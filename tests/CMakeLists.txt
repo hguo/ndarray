@@ -192,6 +192,11 @@ target_link_libraries(benchmark_storage ndarray)
 # Note: benchmarks are not added as tests, they are run manually
 message("  - benchmark_storage: Storage backend performance (run manually)")
 
+# Zero-copy time-series microbenchmark (16^3x10, 32^3x10 tornado)
+add_executable(benchmark_zero_copy_timeseries benchmark_zero_copy_timeseries.cpp)
+target_link_libraries(benchmark_zero_copy_timeseries ndarray)
+message("  - benchmark_zero_copy_timeseries: Time-series zero-copy microbenchmark (run manually: ./bin/benchmark_zero_copy_timeseries)")
+
 # Distributed ndarray tests (require MPI)
 if (NDARRAY_HAVE_MPI)
   add_executable(test_distributed_ndarray test_distributed_ndarray.cpp)
