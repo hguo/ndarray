@@ -254,6 +254,69 @@ static inline int file_extension(const std::string& filename, const std::string&
     return file_extension(format);
 }
 
+///
+/// Format auto-detection via magic bytes (NetCDF vs HDF5 fallback)
+/// NetCDF classic signature: "CDF\x01" or "CDF\x02" at offset 0
+/// HDF5 signature: "\x89HDF\r\n\x1a\n" at offset 0 (8 bytes)
+/// Returns FILE_EXT_* or FILE_EXT_NULL if undetermined
+///
+static inline int detect_format_via_magic(const std::string& filename)
+{
+  std::ifstream f(filename, std::ios::binary);
+  if (!f.good()) return FILE_EXT_NULL;
+  unsigned char header[8] = {0};
+  f.read(reinterpret_cast<char*>(header), 8);
+  std::streamsize n = f.gcount();
+  if (n < 4) return FILE_EXT_NULL;
+
+  // NetCDF classic: "CDF" + version byte 1 or 2 (and HDF5-based NetCDF4 also has HDF5 sig)
+  if (header[0]==0x43 && header[1]==0x44 && header[2]==0x46) {
+    return FILE_EXT_NETCDF;
+  }
+  if (n >= 8) {
+    const unsigned char hdf5_sig[8] = {0x89, 0x48, 0x44, 0x46, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (std::memcmp(header, hdf5_sig, 8)==0) {
+      // Could be HDF5 or NetCDF4 (which is HDF5-based). Prefer HDF5 magic but
+      // caller may still try NetCDF open; distinguish via extension if needed.
+      // Use H5Fis_hdf5 probe when available.
+#if NDARRAY_HAVE_HDF5
+      // H5Fis_hdf5 is definitive for HDF5; NetCDF4 also returns true, so we
+      // need to check: if it's HDF5-declared it's at least HDF5-family.
+      // We return HDF5 here; NetCDF fallback will be tried by caller if open fails.
+      // To be more precise, we can probe with nc_open; but keep simple.
+      // If file was detected as HDF5 but caller expected NetCDF, H5Fis_hdf5 still true,
+      // so we treat as HDF5 and let NetCDF open succeed anyway (NetCDF4 reads HDF5).
+#endif
+      return FILE_EXT_HDF5;
+    }
+  }
+  return FILE_EXT_NULL;
+}
+
+static inline std::string format_ext_to_string(int ext)
+{
+  switch(ext) {
+    case FILE_EXT_NETCDF: return "netcdf";
+    case FILE_EXT_HDF5: return "h5";
+    case FILE_EXT_BIN: return "binary";
+    case FILE_EXT_BP: return "adios2";
+    case FILE_EXT_VTI: return "vti";
+    case FILE_EXT_VTU: return "vtu";
+    case FILE_EXT_PVTU: return "pvtu";
+    case FILE_EXT_VTK: return "vtk";
+    default: return "unknown";
+  }
+}
+
+static inline std::string suggest_fix_for_format_mismatch(int detected, int requested, const std::string& filename)
+{
+  if (detected==FILE_EXT_NULL) return "";
+  if (detected==requested) return "";
+  return " File '" + filename + "' magic bytes suggest format '" + format_ext_to_string(detected) +
+         "' but requested format was '" + format_ext_to_string(requested) +
+         "'. Hint: set format: " + format_ext_to_string(detected) + " in YAML or rename file extension.";
+}
+
 } // namespace ftk
 
 #endif

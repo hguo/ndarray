@@ -65,6 +65,12 @@ enum {
   ERR_MESH_NONSIMPLICIAL,
   ERR_MESH_EMPTY,
   ERR_STREAM_FORMAT = 9000,
+  ERR_STREAM_EMPTY = 9001,
+  ERR_STREAM_TIMESTEPS_ZERO = 9002,
+  ERR_STREAM_MISSING_VARIABLE = 9003,
+  ERR_STREAM_SHAPE_MISMATCH = 9004,
+  ERR_STREAM_SYNTHETIC_CONFIG = 9005,
+  ERR_STREAM_INVALID_TIMESTEP = 9006,
   ERR_UNKNOWN_OPTIONS = 10000
 };
 
@@ -125,6 +131,12 @@ inline std::string err2str(int e)
   case ERR_MESH_NONSIMPLICIAL: return "unsupported nonsimplicial mesh";
   case ERR_MESH_EMPTY: return "empty mesh";
   case ERR_STREAM_FORMAT: return "wrong stream format";
+  case ERR_STREAM_EMPTY: return "empty stream (no substreams or no data)";
+  case ERR_STREAM_TIMESTEPS_ZERO: return "stream has zero timesteps";
+  case ERR_STREAM_MISSING_VARIABLE: return "missing variable in stream";
+  case ERR_STREAM_SHAPE_MISMATCH: return "shape/dimension mismatch in stream";
+  case ERR_STREAM_SYNTHETIC_CONFIG: return "invalid synthetic stream configuration";
+  case ERR_STREAM_INVALID_TIMESTEP: return "invalid timestep index";
   default: return "unknown error: " + std::to_string(e);
   }
 }

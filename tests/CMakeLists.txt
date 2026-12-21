@@ -15,6 +15,10 @@ if (NDARRAY_HAVE_YAML)
   add_executable(test_ndarray_stream test_ndarray_stream.cpp)
   target_link_libraries(test_ndarray_stream ndarray)
   add_test(NAME ndarray_stream COMMAND test_ndarray_stream)
+
+  add_executable(test_stream_robustness test_stream_robustness.cpp)
+  target_link_libraries(test_stream_robustness ndarray)
+  add_test(NAME stream_robustness COMMAND test_stream_robustness)
 endif()
 
 # Zero-copy optimization test

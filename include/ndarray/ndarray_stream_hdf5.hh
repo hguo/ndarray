@@ -80,7 +80,18 @@ inline void substream_h5<StoragePolicy>::read(int i, std::shared_ptr<group_type>
     }
 
     if (did == H5I_INVALID_HID) {
-      if (!var.is_optional) fatal("cannot read variable " + var.name);
+      if (!var.is_optional) {
+        std::string full = "[substream '" + this->name + "' file '" + filename + "'] missing required HDF5 variable '" + var.name +
+          "' (timestep " + std::to_string(i) + ", local_timestep " + std::to_string(local_timestep) + "). Tried: [";
+        for (size_t k=0;k<var.possible_names.size();++k){ if(k) full+=", "; full+="'"+var.possible_names[k]+"'"; }
+        full += "]. Hint: check dataset names with 'h5dump -n' or 'h5ls', or fix h5_name pattern (e.g. data_t%d), or mark variable optional: true.";
+        int detected = ftk::detect_format_via_magic(filename);
+        if (detected==ftk::FILE_EXT_NETCDF) {
+          full += " Note: file magic suggests NetCDF, but format is 'h5'." + ftk::suggest_fix_for_format_mismatch(detected, ftk::FILE_EXT_HDF5, filename);
+        }
+        H5Fclose(fid);
+        throw stream_error(ERR_STREAM_MISSING_VARIABLE, full);
+      }
       continue;
     }
 

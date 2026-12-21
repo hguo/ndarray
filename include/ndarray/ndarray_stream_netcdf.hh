@@ -160,14 +160,23 @@ inline void substream_netcdf<StoragePolicy>::read(int i, std::shared_ptr<group_t
 
     } else { // failed
       if (!var.is_optional) {
-        // Variable is required but not found - provide helpful error
-        std::string error_msg = create_variable_not_found_message(
+        std::string hint_msg = create_variable_not_found_message(
             var.possible_names, ncid);
-        fprintf(stderr, "[NDARRAY ERROR] %s", error_msg.c_str());
-
-        // For now, just warn instead of fatal error to maintain backward compatibility
-        // In future versions, this should throw or fatal
-        // fatal(ERR_NETCDF);
+        // Enrich with filename + substream context and suggested fix
+        std::string full = "[substream '" + this->name + "' file '" + f + "'] missing required variable '" + var.name +
+          "'. Tried: [";
+        for (size_t k=0;k<var.possible_names.size();++k){ if(k) full+=", "; full+="'"+var.possible_names[k]+"'"; }
+        full += "]. " + hint_msg +
+          " Hint: check 'vars:' entry names match the file (use ncdump -h on NetCDF), or set possible_names / nc_name, or mark optional: true.";
+        // Magic-byte fallback hint if file looks like HDF5
+        if (!this->filenames.empty()) {
+          int detected = ftk::detect_format_via_magic(f);
+          if (detected==ftk::FILE_EXT_HDF5) {
+            full += " Note: file magic suggests HDF5, but format is 'netcdf'." + ftk::suggest_fix_for_format_mismatch(detected, ftk::FILE_EXT_NETCDF, f);
+          }
+        }
+        fprintf(stderr, "[NDARRAY ERROR] %s\n", full.c_str());
+        throw stream_error(ERR_STREAM_MISSING_VARIABLE, full);
       }
     }
   }

@@ -185,6 +185,62 @@ struct substream_synthetic_tornado : public substream_synthetic<StoragePolicy> {
 // Implementation
 ///////////
 
+namespace detail {
+inline void validate_synthetic_common(const std::string& name,
+                                      const std::vector<int>& dims,
+                                      int timesteps,
+                                      size_t var_count)
+{
+  if (dims.empty()) {
+    throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+      "synthetic substream '" + name + "' missing required field 'dimensions'. "
+      "Example: dimensions: [32, 32]  (or [32,32,32] for 3D). "
+      "Hint: add 'dimensions:' at substream level or stream-level 'dimensions:' override.");
+  }
+  for (auto d : dims) {
+    if (d <= 0) {
+      throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+        "synthetic substream '" + name + "' has non-positive dimension value " + std::to_string(d) +
+        " in dimensions=[" + [&]{
+          std::string s; for(size_t i=0;i<dims.size();++i){ if(i) s+=", "; s+=std::to_string(dims[i]);} return s;
+        }() + "]. Hint: dimensions must be positive integers.");
+    }
+  }
+  if (timesteps <= 0) {
+    throw stream_error(ERR_STREAM_TIMESTEPS_ZERO,
+      "synthetic substream '" + name + "' has timesteps=" + std::to_string(timesteps) +
+      " (must be >0). Hint: set 'timesteps: N' with N>=1, e.g. timesteps: 10.");
+  }
+  if (var_count == 0) {
+    throw stream_error(ERR_STREAM_EMPTY,
+      "synthetic substream '" + name + "' has no variables defined. "
+      "Hint: add 'vars:' list with at least one entry, e.g. vars: [{name: scalar, dtype: float32}].");
+  }
+}
+inline void validate_ndims(const std::string& name, const std::string& synth_type,
+                           size_t actual, size_t expected, const std::string& hint)
+{
+  if (actual != expected) {
+    throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+      "synthetic substream '" + name + "' type '" + synth_type + "' requires " +
+      std::to_string(expected) + "D dimensions, but got " + std::to_string(actual) + "D " +
+      "(dimensions size=" + std::to_string(actual) + "). " + hint);
+  }
+}
+inline void validate_ndims_any(const std::string& name, const std::string& synth_type,
+                               size_t actual, const std::vector<size_t>& allowed,
+                               const std::string& hint)
+{
+  bool ok=false; for(auto a: allowed) if(a==actual) ok=true;
+  if(!ok){
+    std::string allowed_str; for(size_t i=0;i<allowed.size();++i){ if(i) allowed_str+="/"; allowed_str+=std::to_string(allowed[i]);}
+    throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+      "synthetic substream '" + name + "' type '" + synth_type + "' requires " + allowed_str + "D dimensions, but got " +
+      std::to_string(actual) + "D. " + hint);
+  }
+}
+} // namespace detail
+
 template <typename StoragePolicy>
 inline void substream_synthetic<StoragePolicy>::initialize(YAML::Node y)
 {
@@ -192,6 +248,12 @@ inline void substream_synthetic<StoragePolicy>::initialize(YAML::Node y)
     this->total_timesteps = ytimesteps.as<int>();
   else
     this->total_timesteps = 10;
+
+  if (this->total_timesteps <= 0) {
+    throw stream_error(ERR_STREAM_TIMESTEPS_ZERO,
+      "synthetic substream '" + this->name + "' has timesteps=" + std::to_string(this->total_timesteps) +
+      " (must be >0). Hint: set 'timesteps: N' with N>=1.");
+  }
 }
 
 template <typename StoragePolicy>
@@ -208,7 +270,9 @@ inline void substream_synthetic_woven<StoragePolicy>::initialize(YAML::Node y)
   if (auto yt0 = y["t0"])
     this->t0 = yt0.as<double>();
 
-  assert(this->has_dimensions());
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims(this->name, "woven", this->dimensions.size(), 2,
+    "Hint: woven requires 2D, e.g. dimensions: [32, 32].");
 }
 
 template <typename StoragePolicy>
@@ -305,31 +369,31 @@ inline void substream_synthetic_woven<StoragePolicy>::read(int i, std::shared_pt
     else g->set(var.name, p_double);
 
 #else
-    // Non-MPI mode: generate full data
+    // Non-MPI mode: generate full data (zero-copy via move)
     if (var.dtype == NDARRAY_DTYPE_FLOAT) {
-      const auto arr = synthetic_woven_2D<float, StoragePolicy>(
+      auto arr = synthetic_woven_2D<float, StoragePolicy>(
           dims[0], dims[1],
           static_cast<float>(t0 + delta * i),
           static_cast<float>(scaling_factor));
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else if (var.dtype == NDARRAY_DTYPE_DOUBLE || var.is_dtype_auto) {
-      const auto arr = synthetic_woven_2D<double, StoragePolicy>(
+      auto arr = synthetic_woven_2D<double, StoragePolicy>(
           dims[0], dims[1],
           t0 + delta * i,
           scaling_factor);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else if (var.dtype == NDARRAY_DTYPE_INT) {
-      const auto arr = synthetic_woven_2D<int, StoragePolicy>(
+      auto arr = synthetic_woven_2D<int, StoragePolicy>(
           dims[0], dims[1],
           static_cast<int>(t0 + delta * i),
           static_cast<int>(scaling_factor));
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else {
-      const auto arr = synthetic_woven_2D<double, StoragePolicy>(
+      auto arr = synthetic_woven_2D<double, StoragePolicy>(
           dims[0], dims[1],
           t0 + delta * i,
           scaling_factor);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     }
 #endif
   }
@@ -368,7 +432,9 @@ inline void substream_synthetic_moving_extremum<StoragePolicy>::initialize(YAML:
   if (auto ysign = y["sign"])
     this->sign = ysign.as<int>();
 
-  assert(this->has_dimensions());
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims_any(this->name, "moving_extremum", this->dimensions.size(), {2,3},
+    "Hint: moving_extremum supports 2D (e.g. [32,32]) or 3D (e.g. [32,32,32]).");
 }
 
 template <typename StoragePolicy>
@@ -450,14 +516,16 @@ inline void substream_synthetic_moving_extremum<StoragePolicy>::read(int i, std:
         }
         arr.from_array(arr_native);
       } else {
-        fatal("moving_extremum only supports 2D and 3D");
+        throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+          "moving_extremum substream '" + this->name + "' read failed: unsupported ndims=" + std::to_string(ndims) +
+          ". Expected 2 or 3. Check dimensions in YAML (e.g. [32,32] or [32,32,32]).");
       }
     }
 
     g->set(var.name, std::move(arr));  // Use move to preserve distribution metadata
 
 #else
-    // Non-MPI mode: generate full data
+    // Non-MPI mode: generate full data (zero-copy via move)
     if (ndims == 2) {
       double x0_arr[2] = {x0[0], x0[1]};
       double dir_arr[2] = {dir[0], dir[1]};
@@ -468,7 +536,7 @@ inline void substream_synthetic_moving_extremum<StoragePolicy>::read(int i, std:
       }
       ndarray<double, StoragePolicy> arr;
       arr.from_array(arr_native);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else if (ndims == 3) {
       double x0_arr[3] = {x0[0], x0[1], x0[2]};
       double dir_arr[3] = {dir[0], dir[1], dir[2]};
@@ -479,9 +547,11 @@ inline void substream_synthetic_moving_extremum<StoragePolicy>::read(int i, std:
       }
       ndarray<double, StoragePolicy> arr;
       arr.from_array(arr_native);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else {
-      fatal("moving_extremum only supports 2D and 3D");
+      throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+        "moving_extremum substream '" + this->name + "' read failed: unsupported ndims=" + std::to_string(ndims) +
+        ". Expected 2 or 3.");
     }
 #endif
   }
@@ -507,8 +577,9 @@ inline void substream_synthetic_double_gyre<StoragePolicy>::initialize(YAML::Nod
   if (auto ydelta = y["delta"])
     this->delta = ydelta.as<double>();
 
-  assert(this->has_dimensions());
-  assert(this->dimensions.size() == 2);
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims(this->name, "double_gyre", this->dimensions.size(), 2,
+    "Hint: double_gyre requires 2D, e.g. dimensions: [64, 32].");
 }
 
 template <typename StoragePolicy>
@@ -520,10 +591,10 @@ inline void substream_synthetic_double_gyre<StoragePolicy>::read(int i, std::sha
         this->dimensions[1],
         t0 + delta * i,
         false, A, omega, epsilon);
-    // Convert to target storage policy
+    // Convert to target storage policy (zero-copy via move)
     ndarray<double, StoragePolicy> arr;
     arr.from_array(arr_native);
-    g->set(var.name, arr);
+    g->set(var.name, std::move(arr));
   }
 }
 
@@ -538,8 +609,9 @@ inline void substream_synthetic_merger<StoragePolicy>::initialize(YAML::Node y)
   if (auto ydelta = y["delta"])
     this->delta = ydelta.as<double>();
 
-  assert(this->has_dimensions());
-  assert(this->dimensions.size() == 2);
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims(this->name, "merger", this->dimensions.size(), 2,
+    "Hint: merger requires 2D, e.g. dimensions: [48, 48].");
 }
 
 template <typename StoragePolicy>
@@ -550,10 +622,10 @@ inline void substream_synthetic_merger<StoragePolicy>::read(int i, std::shared_p
         this->dimensions[0],
         this->dimensions[1],
         t0 + delta * i);
-    // Convert to target storage policy
+    // Convert to target storage policy (zero-copy via move)
     ndarray<double, StoragePolicy> arr;
     arr.from_array(arr_native);
-    g->set(var.name, arr);
+    g->set(var.name, std::move(arr));
   }
 }
 
@@ -571,7 +643,9 @@ inline void substream_synthetic_moving_ramp<StoragePolicy>::initialize(YAML::Nod
   if (auto ydelta = y["delta"])
     this->delta = ydelta.as<double>();
 
-  assert(this->has_dimensions());
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims_any(this->name, "moving_ramp", this->dimensions.size(), {2,3},
+    "Hint: moving_ramp supports 2D or 3D, e.g. dimensions: [40, 30] or [32,32,32].");
 }
 
 template <typename StoragePolicy>
@@ -586,19 +660,21 @@ inline void substream_synthetic_moving_ramp<StoragePolicy>::read(int i, std::sha
     if (ndims == 2) {
       auto arr_native = synthetic_moving_ramp<double, 2>(
           dims_size_t, x0, rate, delta * i);
-      // Convert to target storage policy
+      // Convert to target storage policy (zero-copy via move)
       ndarray<double, StoragePolicy> arr;
       arr.from_array(arr_native);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else if (ndims == 3) {
       auto arr_native = synthetic_moving_ramp<double, 3>(
           dims_size_t, x0, rate, delta * i);
-      // Convert to target storage policy
+      // Convert to target storage policy (zero-copy via move)
       ndarray<double, StoragePolicy> arr;
       arr.from_array(arr_native);
-      g->set(var.name, arr);
+      g->set(var.name, std::move(arr));
     } else {
-      fatal("moving_ramp only supports 2D and 3D");
+      throw stream_error(ERR_STREAM_SYNTHETIC_CONFIG,
+        "moving_ramp substream '" + this->name + "' read failed: unsupported ndims=" + std::to_string(ndims) +
+        ". Expected 2 or 3. Check dimensions (e.g. [40,30] for 2D).");
     }
   }
 }
@@ -611,8 +687,9 @@ inline void substream_synthetic_tornado<StoragePolicy>::initialize(YAML::Node y)
   if (auto ytime_start = y["time_start"])
     this->time_start = ytime_start.as<int>();
 
-  assert(this->has_dimensions());
-  assert(this->dimensions.size() == 3);
+  detail::validate_synthetic_common(this->name, this->dimensions, this->total_timesteps, this->variables.size());
+  detail::validate_ndims(this->name, "tornado", this->dimensions.size(), 3,
+    "Hint: tornado requires 3D, e.g. dimensions: [32, 32, 32]. Tornado is a 3D vector field; 2D input indicates a config error.");
 }
 
 template <typename StoragePolicy>
@@ -624,10 +701,10 @@ inline void substream_synthetic_tornado<StoragePolicy>::read(int i, std::shared_
         this->dimensions[1],
         this->dimensions[2],
         time_start + i);
-    // Convert to target storage policy
+    // Convert to target storage policy (zero-copy via move)
     ndarray<double, StoragePolicy> arr;
     arr.from_array(arr_native);
-    g->set(var.name, arr);
+    g->set(var.name, std::move(arr));
   }
 }
 

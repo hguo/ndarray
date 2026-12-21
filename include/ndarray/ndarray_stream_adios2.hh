@@ -63,8 +63,10 @@ inline void substream_adios2<StoragePolicy>::read(int i, std::shared_ptr<group_t
       if (var.is_optional)
         continue;
       else {
-        fatal("cannot find variable " + var.name);
-        return;
+        std::string full = "[substream '" + this->name + "' file '" + f + "'] missing required ADIOS2 variable '" + var.name + "'. Tried: [";
+        for (size_t k=0;k<var.possible_names.size();++k){ if(k) full+=", "; full+="'"+var.possible_names[k]+"'"; }
+        full += "]. Hint: check variable names in BP file (bpls -l), or set possible_names, or mark optional: true.";
+        throw stream_error(ERR_STREAM_MISSING_VARIABLE, full);
       }
     } else {
       // For files written with BeginStep/EndStep, explicitly read step 0

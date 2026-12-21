@@ -25,6 +25,10 @@ struct ndarray_group : public std::map<std::string, std::shared_ptr<ndarray_base
   template <typename T> void set(const std::string key, const ndarray<T, StoragePolicy> &arr);
   template <typename T> void set(const std::string key, ndarray<T, StoragePolicy> &&arr);  // Move version
 
+  template <typename T> std::shared_ptr<ndarray<T, StoragePolicy>> get_ptr(const std::string key) const {
+    if (has(key)) return std::dynamic_pointer_cast<ndarray<T, StoragePolicy>>(at(key));
+    else return nullptr;
+  }
   template <typename T> std::shared_ptr<ndarray<T, StoragePolicy>> get_ptr(const std::string key) {
     if (has(key)) return std::dynamic_pointer_cast<ndarray<T, StoragePolicy>>(at(key));
     else return nullptr;
@@ -34,6 +38,9 @@ struct ndarray_group : public std::map<std::string, std::shared_ptr<ndarray_base
   // WARNING: Reference is only valid while ndarray_group exists
   template <typename T> const ndarray<T, StoragePolicy>& get_ref(const std::string key) const;
   template <typename T> ndarray<T, StoragePolicy>& get_ref(const std::string key);
+  // Alias for mutable reference (explicit zero-copy write access)
+  template <typename T> ndarray<T, StoragePolicy>& get_mref(const std::string key) { return get_ref<T>(key); }
+  template <typename T> const ndarray<T, StoragePolicy>& get_mref(const std::string key) const { return get_ref<T>(key); }
 
   void remove(const std::string key);
 

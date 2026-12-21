@@ -533,9 +533,28 @@ inline int stream<StoragePolicy>::total_timesteps() const
   return 0;
 }
 
+inline std::string build_empty_stream_hint() {
+  return " Stream is empty (total_timesteps==0). Possible causes:\n"
+         "  - All substreams are 'static: true' (no time-varying data). Remove static flag or add a time-varying substream.\n"
+         "  - Synthetic substream has timesteps: 0 (must be >=1). Check YAML: timesteps: N.\n"
+         "  - File-based substream found 0 timesteps (e.g., NetCDF unlimited dim has length 0, or HDF5 timesteps_per_file misconfigured).\n"
+         "  - No substreams enabled (all optional and files missing). Check filenames / glob patterns.";
+}
+
 template <typename StoragePolicy>
 inline std::shared_ptr<typename stream<StoragePolicy>::group_type> stream<StoragePolicy>::read(int i)
 {
+  int nt = total_timesteps();
+  if (nt == 0) {
+    throw stream_error(ERR_STREAM_EMPTY,
+      "Cannot read timestep " + std::to_string(i) + ": stream has 0 timesteps (empty stream)." + build_empty_stream_hint());
+  }
+  if (i < 0 || i >= nt) {
+    throw stream_error(ERR_STREAM_INVALID_TIMESTEP,
+      "Timestep index " + std::to_string(i) + " out of range [0, " + std::to_string(nt) + "). "
+      "Total timesteps=" + std::to_string(nt) + ". Hint: check loop bounds (for t=0; t<stream.total_timesteps(); ++t).");
+  }
+
   std::shared_ptr<group_type> g(new group_type);
 
   for (auto &sub : this->substreams)
@@ -661,6 +680,8 @@ inline void variable::parse_yaml(YAML::Node y)
 template <typename StoragePolicy>
 inline int substream<StoragePolicy>::locate_timestep_file_index(int i)
 {
+  if (filenames.empty() || timesteps_per_file.empty() || first_timestep_per_file.empty()) return -1;
+  if (current_file_index < 0 || current_file_index >= (int)filenames.size()) current_file_index = 0;
   int fi = current_file_index;
   int ft = first_timestep_per_file[fi],
       nt = timesteps_per_file[fi];
