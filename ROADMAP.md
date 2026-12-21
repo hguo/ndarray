@@ -2,140 +2,85 @@
 
 This document outlines planned features and improvements for future releases.
 
+**Last updated**: 2026-12-20
+**Current version**: v0.0.3-alpha
+**Maintenance mode**: see [docs/archive/MAINTENANCE-MODE.md](docs/archive/MAINTENANCE-MODE.md)
+
+---
+
+## FTK2-Driven Priorities
+
+These priorities are driven by FTK2 integration needs. See [docs/FTK2_INTEGRATION.md](docs/FTK2_INTEGRATION.md) and [FTK2 docs/NDARRAY_INTEGRATION.md](../ftk2/docs/NDARRAY_INTEGRATION.md) for the full integration picture.
+
+### 1. Streaming / Incremental Stitching
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `stream::total_timesteps()` + `stream::read(t)` with YAML `stream:` config | **Done** | Core sliding-window API in `ndarray_stream.hh` |
+| `timesteps_per_file` / multi-file stitching (NetCDF unlimited dim) | **Done** | `ndarray_stream_netcdf.hh`, `HDF5_TIMESTEPS_PER_FILE.md` |
+| Synthetic streaming (`format: synthetic`) for FTK2 testing | **Done** | 19 YAML examples, `SYNTHETIC_STREAMS_SUMMARY.md` |
+| Binary / ADIOS2 / HDF5 streaming | **Done** | `ndarray_stream_{binary,hdf5,adios2}.hh` |
+| FTK2 `StreamingDataLoader` + `execute_streaming()` (2 timesteps in memory) | **Done in FTK2** | `HIGH_LEVEL_API_PROGRESS.md` Phase 1; ndarray provides the stream primitives |
+| Incremental union-find stitching across slabs (O(N_spatial) memory) | **Next** | FTK2 Phase 2-3 in `STREAMING_EXECUTION.md`; may need ndarray `is_optional`/`is_static` refinements |
+| Checkpointing + progress callbacks | **Next** | Partial in FTK2 `feature_tracker.hpp`; ndarray side done (no extra I/O needed) |
+
+### 2. VTU / VTK Time Series
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `format: vti` (VTK ImageData) input | **Done** | `ndarray_stream_vtk.hh` (`substream_vti`) |
+| `format: vtu_resample` → regular grid (VTU → lattice resampling) | **Done** | `substream_vtu_resample` with `resample_dims` |
+| `format: vtu` / native unstructured VTU time series | **Next** | Requested by FTK2 for XGC/MPAS without resampling; requires connectivity extraction |
+| `vti_output` writer | **Done** | `substream_vti_o` |
+| Time-varying connectivity (deforming mesh) | **Deferred** | FTK2 Milestone 4; low priority, research track |
+
+Reference YAML patterns are in [docs/FTK2_INTEGRATION.md](docs/FTK2_INTEGRATION.md#vtu-time-series).
+
+### 3. Format Auto-Detection
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `file_extension()` / `file_extension(filename, format)` with `format: auto` dispatch | **Done** | `include/ndarray/util.hh` — `format == "auto" \|\| format.empty()` → probe by extension |
+| `read_netcdf_auto` / auto-detect parallel vs serial I/O | **Done** | `PHASE3_IO_AUTO_DETECTION.md` (archived), `ndarray.hh` docstrings |
+| Distributed auto-detection (MPI rank/size probe) | **Done** | `ndarray_stream.hh` constructor queries `MPI_Initialized`/`Comm_rank` |
+| Uniform `format: auto` for stream substreams (infer from `filenames:` glob) | **Next** | Currently per-file; stream-level auto would simplify FTK2 YAML |
+
+### 4. Zero-Copy & FTK2 Ergonomics
+
+| Item | Status | Notes |
+|------|--------|-------|
+| `ndarray_group::get_ref<T>(key)` zero-copy accessor | **Done** | `ZERO_COPY_OPTIMIZATION.md`, `VECTOR_CONVERSION.md` |
+| `possible_names` / `h5_name` / `nc_name` / `name_patterns` aliasing | **Done** | `ndarray_stream.hh:variable::parse_yaml` |
+| `is_optional` / `is_enabled` / `is_static` per substream + variable | **Done** | `ndarray_stream.hh`, `OPTIONAL_YAML.md` |
+| `is_optional` semantics for binary (ignored) documented | **Done** | Comment in `ndarray_stream.hh:variable::is_optional` |
+
 ---
 
 ## Future Features
 
 ### C++23 mdspan Storage Backend
 
-**Status**: Proposed
-**Target**: v0.1.0 or later
-**Priority**: Medium
+**Status**: Stub landed — deferred to v0.1.0+
+**Priority**: Medium-Low (FTK2 does not require it)
+**Decision (2026-12-20)**: A header-only stub is now at `include/ndarray/storage/storage_mdspan.hh` with compile guards. Full implementation is deferred because:
+- FTK2 priorities (streaming/VTU/auto-detection) are higher.
+- C++23 `<mdspan>` requires GCC 14+/Clang 18+/MSVC 19.37+; AppleClang 21 still lacks it.
+- A `kokkos/mdspan` fallback is possible but adds a dependency.
+- The policy-based design already accommodates it with zero API breakage when enabled.
 
-#### Overview
+#### What the stub provides
+- `ftk::mdspan_storage::container_type<T>` with `data()`/`size()`/`resize()`/`fill()`/`reshape()` + `view_c()`/`view_f()` placeholders.
+- Graceful degradation: without `<mdspan>` it exposes `mdspan_storage_unavailable` with a diagnostic `reason()`.
+- Documents ownership model: `std::vector<T>` owns data, `std::mdspan` is a non-owning view.
 
-Add `mdspan_storage` as a fourth storage backend option, leveraging the C++23 standard library's `std::mdspan` for multi-dimensional array views.
+#### Remaining tasks (when prioritized)
+1. **CMake**: `ndarray_option(USE_MDSPAN …)` + C++23/`__has_include(<mdspan>)` probe + `NDARRAY_HAVE_MDSPAN`.
+2. **Extents/layouts**: `std::dextents` + `layout_right` (C) / `layout_left` (Fortran) / `layout_stride`.
+3. **API**: `arr.to_mdspan()` / `arr.from_mdspan(view)` interop helpers.
+4. **Tests/CI**: `test_storage_backends.cpp` pattern + C++23 CI job.
+5. **Docs**: update `STORAGE_BACKENDS.md` + examples.
 
-#### Motivation
-
-- **Standards-based**: Uses C++23 standard library, no external dependencies when compiler supports it
-- **Future-proof**: Part of the C++ standard, guaranteed long-term support
-- **Interoperability**: Standard way to pass multi-dimensional views between libraries
-- **Performance**: mdspan enables compiler optimizations with layout policies and accessor policies
-- **Zero-cost abstraction**: Fits existing policy-based design pattern seamlessly
-
-#### Design Approach
-
-```cpp
-// Storage backend interface
-template<typename T>
-struct mdspan_storage {
-  using value_type = T;
-  using extents_type = std::dextents<size_t, std::dynamic_extent>;
-
-  std::vector<T> data_;           // Owns the data
-  std::vector<size_t> shape_;     // Dimension sizes
-
-  // Required storage interface
-  T* data() { return data_.data(); }
-  const T* data() const { return data_.data(); }
-  size_t size() const { return data_.size(); }
-  void resize(size_t n) { data_.resize(n); }
-  void fill(const T& value) { std::fill(data_.begin(), data_.end(), value); }
-
-  // mdspan-specific: create view with shape
-  auto view() {
-    return std::mdspan<T, extents_type>(data_.data(), to_extents(shape_));
-  }
-};
-
-// Usage
-ftk::ndarray<float, ftk::mdspan_storage> arr;
-arr.reshapec(100, 200, 50);
-auto view = arr.get_mdspan_view();  // std::mdspan view
-```
-
-#### Implementation Tasks
-
-1. **CMake configuration**:
-   ```cmake
-   ndarray_option(USE_MDSPAN "Enable C++23 mdspan storage backend" AUTO)
-   ```
-   - Detect C++23 support and `<mdspan>` availability
-   - Fallback to standalone mdspan library for C++17/20
-   - Set `NDARRAY_HAVE_MDSPAN` flag
-
-2. **Storage backend**:
-   - Create `include/ndarray/storage_mdspan.hh`
-   - Implement storage interface: `data()`, `size()`, `resize()`, `fill()`
-   - Handle dimension tracking for extents conversion
-   - Support both C-order and Fortran-order layouts
-
-3. **Layout policies**:
-   - `std::layout_right` for C-order (row-major)
-   - `std::layout_left` for Fortran-order (column-major)
-   - `std::layout_stride` for general strides
-
-4. **Public API extensions** (optional):
-   - `arr.to_mdspan()` - create mdspan view
-   - `arr.from_mdspan(view)` - construct from mdspan
-   - Interop with other mdspan-based libraries
-
-5. **Testing**:
-   - Storage backend tests (following `test_storage_backends.cpp` pattern)
-   - I/O tests with mdspan storage
-   - Layout conversion tests
-   - CI job with C++23 compiler
-
-6. **Documentation**:
-   - Update `docs/STORAGE_BACKENDS.md`
-   - Add mdspan examples to README
-   - Document compiler requirements
-
-#### Considerations
-
-**Compiler Support**:
-- GCC 14+ (C++23)
-- Clang 18+ (C++23)
-- MSVC 19.37+ (VS 2022 17.7+)
-- Fallback: Use [kokkos/mdspan](https://github.com/kokkos/mdspan) for C++17/20
-
-**Ownership Model**:
-- mdspan is non-owning (view only)
-- Pair with `std::vector` for data ownership
-- Clear semantics: `mdspan_storage` owns data, exposes views
-
-**Layout Flexibility**:
-- Support different layout policies (row-major, column-major, strided)
-- Allow users to choose layout via template parameter
-- Default to Fortran-order (layout_left) for consistency with ndarray internals
-
-**API Design**:
-- Keep storage backend interface unchanged
-- mdspan views as optional feature (not required for basic usage)
-- Maintain backward compatibility
-
-#### Benefits
-
-1. **Modern C++**: Positions ndarray as forward-looking library
-2. **Zero external dependencies**: When using C++23 compiler
-3. **Standard interoperability**: Works with any mdspan-compatible library
-4. **Performance**: Compiler can optimize based on layout information
-5. **Fits existing design**: No changes to storage policy architecture
-
-#### Timeline
-
-- **Research phase**: Evaluate compiler support, test standalone mdspan library
-- **Prototype**: Implement basic mdspan_storage backend
-- **Testing**: Comprehensive tests across compilers
-- **Documentation**: Usage guide and API reference
-- **Release**: Include in v0.1.0 or later
-
-#### Related Work
-
-- C++23 standard: [P0009R18](http://www.open-std.org/jtc1/sc22/wg21/docs/papers/2022/p0009r18.html)
-- Standalone library: [kokkos/mdspan](https://github.com/kokkos/mdspan)
-- Similar libraries: xarray, xtensor (no mdspan yet)
+For full design, compiler matrix, and ownership notes, see git history of this section (pre-2026-12-20).
 
 ---
 
@@ -147,7 +92,7 @@ auto view = arr.get_mdspan_view();  // std::mdspan view
 - Production validation with real users
 
 ### Build System Simplification
-- Reduce CMake complexity (currently 512 lines)
+- Reduce CMake complexity (currently ~512 lines)
 - Modularize optional dependencies
 - Improve configuration messages
 
@@ -163,5 +108,11 @@ auto view = arr.get_mdspan_view();  // std::mdspan view
 
 ---
 
-**Last Updated**: 2026-02-21
+## How to read this roadmap vs FTK2
+
+- **ndarray** owns: stream I/O, format handling, zero-copy, storage backends.
+- **FTK2** owns: mesh extrusion, predicates, tracking/stitching, output writers.
+- Cross-repo docs: ndarray [FTK2_INTEGRATION.md](docs/FTK2_INTEGRATION.md) ↔ FTK2 [NDARRAY_INTEGRATION.md](../ftk2/docs/NDARRAY_INTEGRATION.md).
+
+**Last Updated**: 2026-12-20
 **Current Version**: v0.0.3-alpha

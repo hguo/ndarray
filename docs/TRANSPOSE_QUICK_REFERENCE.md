@@ -185,15 +185,15 @@ auto result = ftk::transpose(arr);   // GPU+MPI automatic!
 // Result: distributed AND on GPU
 ```
 
-### Two Modes
+### Two Modes (Pack/Unpack Currently CPU-Staged)
 
-1. **GPU-Aware MPI** (3-4× faster)
-   - Direct GPU-to-GPU communication
+1. **GPU-Aware MPI** (communication only)
+   - MPI uses GPU pointers; pack/unpack still CPU-staged (TODO kernels)
    - Requires CUDA-aware MPI build
 
 2. **CPU Staging** (automatic fallback)
    - Works with any MPI
-   - Stages through CPU memory
+   - Full array staged through CPU
 
 ### Design
 

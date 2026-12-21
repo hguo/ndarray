@@ -11,9 +11,43 @@
 #include <vector>
 #include <algorithm>
 #include <numeric>
+#include <set>
+#include <stdexcept>
+#include <type_traits>
+#include <string>
 
 namespace ftk {
 namespace detail {
+
+// MPI error checking helper: throws invalid_operation on MPI failure with context
+#define MPI_CHECK(call, msg) \
+  do { \
+    int _mpi_err = (call); \
+    if (_mpi_err != MPI_SUCCESS) { \
+      char _err_str[MPI_MAX_ERROR_STRING]; int _err_len; \
+      MPI_Error_string(_mpi_err, _err_str, &_err_len); \
+      throw ::ftk::invalid_operation(std::string(msg) + ": MPI error " + _err_str + \
+                                     " at " + __FILE__ + ":" + std::to_string(__LINE__)); \
+    } \
+  } while (0)
+
+// Shared validation for distributed transpose axes: checks size, uniqueness, range
+inline void validate_transpose_axes_distributed(size_t nd, const std::vector<size_t>& axes) {
+  if (axes.size() != nd) {
+    throw invalid_operation("transpose_distributed: axes size (" + std::to_string(axes.size()) +
+                            ") must match array dimensions (" + std::to_string(nd) + ")");
+  }
+  std::set<size_t> uniq(axes.begin(), axes.end());
+  if (uniq.size() != axes.size()) {
+    throw invalid_operation("transpose_distributed: axes must be unique (no duplicates allowed)");
+  }
+  for (size_t i = 0; i < axes.size(); i++) {
+    if (axes[i] >= nd) {
+      throw invalid_operation("transpose_distributed: axis " + std::to_string(i) + " value " +
+                              std::to_string(axes[i]) + " out of range [0," + std::to_string(nd-1) + "]");
+    }
+  }
+}
 
 /**
  * @brief Validate that transpose permutation is compatible with distributed array constraints
@@ -164,10 +198,13 @@ MPI_Datatype get_mpi_type() {
 }
 
 /**
- * @brief Pack data from region with transpose applied
+ * @brief Pack data from region with transpose applied (SHARED HELPER)
  *
  * Iterates in transposed coordinate order to ensure packed data
- * matches the order expected during unpacking.
+ * matches the order expected during unpacking. This CPU helper is shared
+ * with the GPU+MPI path (transpose_distributed_gpu.hh) which currently
+ * stages pack/unpack through host memory. True GPU packing will be a
+ * separate kernel (see TODO in that header) to avoid duplication confusion.
  */
 template <typename T, typename StoragePolicy>
 void pack_transposed_region(const ndarray<T, StoragePolicy>& input,
@@ -236,7 +273,8 @@ void pack_transposed_region(const ndarray<T, StoragePolicy>& input,
 }
 
 /**
- * @brief Unpack data to region (data is in transposed layout)
+ * @brief Unpack data to region (data is in transposed layout) — SHARED HELPER
+ * @see pack_transposed_region() note about reuse in GPU+MPI path.
  */
 template <typename T, typename StoragePolicy>
 void unpack_transposed_region(ndarray<T, StoragePolicy>& output,
@@ -292,8 +330,18 @@ template <typename T, typename StoragePolicy>
 ndarray<T, StoragePolicy> transpose_distributed(const ndarray<T, StoragePolicy>& input,
                                                  const std::vector<size_t>& axes) {
   const size_t nd = input.nd();
+  if (nd == 0) return input;
+  if (nd == 1) {
+    // 1D distributed: validate but otherwise identity
+    validate_transpose_axes_distributed(nd, axes);
+    return input;
+  }
+  if (!input.is_distributed()) {
+    throw invalid_operation("transpose_distributed: input array is not distributed (call ftk::transpose instead)");
+  }
 
-  // Validate
+  // Validate axes: size/uniqueness/range + component/time constraints
+  validate_transpose_axes_distributed(nd, axes);
   validate_distributed_transpose(input, axes);
 
   // Get old distribution info
@@ -375,44 +423,50 @@ ndarray<T, StoragePolicy> transpose_distributed(const ndarray<T, StoragePolicy>&
   std::vector<MPI_Request> requests;
   requests.reserve(2 * nprocs);
 
-  // Post receives
+  // Post receives (with error checking)
   for (int source_rank = 0; source_rank < nprocs; source_rank++) {
     if (recv_buffers[source_rank].size() > 0 && source_rank != rank) {
       MPI_Request req;
-      MPI_Irecv(recv_buffers[source_rank].data(),
+      MPI_CHECK(MPI_Irecv(recv_buffers[source_rank].data(),
                 recv_buffers[source_rank].size() * type_size,
                 mpi_type,
                 source_rank,
                 0,  // tag
                 comm,
-                &req);
+                &req), "transpose_distributed: MPI_Irecv failed");
       requests.push_back(req);
     }
   }
 
-  // Post sends
+  // Post sends (with error checking)
   for (int target_rank = 0; target_rank < nprocs; target_rank++) {
     if (send_buffers[target_rank].size() > 0 && target_rank != rank) {
       MPI_Request req;
-      MPI_Isend(send_buffers[target_rank].data(),
+      MPI_CHECK(MPI_Isend(send_buffers[target_rank].data(),
                 send_buffers[target_rank].size() * type_size,
                 mpi_type,
                 target_rank,
                 0,  // tag
                 comm,
-                &req);
+                &req), "transpose_distributed: MPI_Isend failed");
       requests.push_back(req);
     }
   }
 
   // Handle self-copy (rank sending to itself)
   if (send_buffers[rank].size() > 0) {
-    recv_buffers[rank] = send_buffers[rank];
+    try {
+      recv_buffers[rank] = send_buffers[rank];
+    } catch (const std::bad_alloc& e) {
+      throw std::runtime_error(std::string("transpose_distributed: OOM during self-copy buffer (rank ") +
+                               std::to_string(rank) + "): " + e.what());
+    }
   }
 
   // Wait for all communication
   if (requests.size() > 0) {
-    MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE);
+    MPI_CHECK(MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE),
+              "transpose_distributed: MPI_Waitall failed");
   }
 
   // Phase 4: Unpack received data

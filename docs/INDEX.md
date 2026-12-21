@@ -1,7 +1,7 @@
 # ndarray Documentation Index
 
 **Version**: 0.0.3
-**Last Updated**: 2026-02-21
+**Last Updated**: 2026-12-20
 
 ---
 
@@ -31,13 +31,15 @@
 ### File Formats
 - **[HDF5](PARALLEL_HDF5.md)** - HDF5 I/O with parallel support
 - **[NetCDF](IO_BACKEND_AGNOSTIC.md)** - NetCDF and PNetCDF I/O
-- **[ADIOS2](ADIOS2_TESTS.md)** - High-performance parallel I/O
-- **[VTK](VTK_TESTS.md)** - Visualization data formats
+- **[ADIOS2](archive/ADIOS2_TESTS.md)** - High-performance parallel I/O
+- **[VTK](archive/VTK_TESTS.md)** - Visualization data formats
 - **[PNG](PNG_SUPPORT.md)** - Image I/O
+- **[FTK2 Integration](FTK2_INTEGRATION.md)** - How FTK2 uses ndarray streams, VTU, zero-copy
 
 ### Time Series
 - **[Streams](OPTIONAL_YAML.md)** - YAML-based stream configuration
 - **[Time Dimension](TIME_DIMENSION.md)** - Time-varying data handling
+- **[Synthetic Streams](SYNTHETIC_STREAMS_SUMMARY.md)** - FTK/FTK2 synthetic catalog (woven, tornado, etc.)
 
 ---
 
@@ -50,7 +52,7 @@
 
 ### Parallel I/O
 - **[Parallel HDF5](PARALLEL_HDF5.md)** - MPI-parallel HDF5 I/O
-- **[PNetCDF](PNETCDF_TESTS.md)** - Parallel NetCDF I/O
+- **[PNetCDF](archive/PNETCDF_TESTS.md)** - Parallel NetCDF I/O
 
 ---
 
@@ -70,15 +72,16 @@
 - **[Exception Handling](EXCEPTION_HANDLING.md)** - Best practices
 
 ### Performance
-- **[Zero-Copy Optimization](ZERO_COPY_OPTIMIZATION.md)** - Reference accessors
+- **[Zero-Copy Optimization](ZERO_COPY_OPTIMIZATION.md)** - Reference accessors via `get_ref()`
 - **[Fortran/C Conventions](FORTRAN_C_CONVENTIONS.md)** - Performance implications
+- **[Storage Backends incl. mdspan stub](STORAGE_BACKENDS.md)** - Native/xtensor/Eigen + C++23 mdspan (see `storage/storage_mdspan.hh`)
 
 ---
 
 ## Build & CI
 
-- **[CMake Simplification](CMAKE_SIMPLIFICATION.md)** - Build system overview
-- **[CI Fixes](CI_FIXES.md)** - Continuous integration setup
+- **[CMake Simplification](archive/CMAKE_SIMPLIFICATION.md)** - Build system overview
+- **[CI Fixes](archive/CI_FIXES.md)** - Continuous integration setup
 
 ---
 

@@ -731,7 +731,7 @@ See [MULTICOMPONENT_ARRAYS_DISTRIBUTED.md](MULTICOMPONENT_ARRAYS_DISTRIBUTED.md)
 - [TIME_DIMENSION.md](TIME_DIMENSION.md) - Handling time-varying multicomponent fields
 - [MULTICOMPONENT_ARRAYS_DISTRIBUTED.md](MULTICOMPONENT_ARRAYS_DISTRIBUTED.md) - **MPI distributed behavior**
 - [DISTRIBUTED_NDARRAY.md](DISTRIBUTED_NDARRAY.md) - General distributed array guide
-- [VTK_TESTS.md](VTK_TESTS.md) - VTK integration examples
+- [VTK_TESTS.md](archive/VTK_TESTS.md) - VTK integration examples
 
 ---
 

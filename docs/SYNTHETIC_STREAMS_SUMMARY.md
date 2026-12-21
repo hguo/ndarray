@@ -141,7 +141,10 @@ From `src/cli/legacy/constants.hh`, the CLI supports:
 
 ## FTK2 Usage
 
-FTK2 examples demonstrate usage of:
+FTK2 high-level API drives synthetic streams via YAML — see [FTK2_INTEGRATION.md](FTK2_INTEGRATION.md) for copy-pastable snippets matching `ftk2/examples/output_*.yaml` and `exact_pv_highlevel.yaml`, and [GETTING_STARTED.md](GETTING_STARTED.md#working-with-time-series) for the stream read loop.
+
+Direct C++ usage (low-level):
+
 - `ftk::synthetic_woven_2Dt<double>()` - Used in critical_point_2d.cpp
 - `ftk::synthetic_merger_2D<double>()` - Used in levelset_2d.cpp
 - Custom sphere intersection data - Used in fiber_3d.cpp
@@ -181,3 +184,12 @@ The ndarray library already has **comprehensive support** for all synthetic stre
 - ✅ 2D, 3D, and time-varying versions
 
 **No action needed** - the synthetic stream support is already complete!
+
+---
+
+## See Also
+
+- [FTK2 Integration](FTK2_INTEGRATION.md) - Stream YAML patterns, VTU, format auto-detection, zero-copy `get_ref()`
+- [Getting Started](GETTING_STARTED.md) - Time series walkthrough with `stream::read(t)` + `get_ref()`
+- [Zero-Copy Optimization](ZERO_COPY_OPTIMIZATION.md) - `get_ref()` benchmarks and migration
+- [Roadmap](../ROADMAP.md) - FTK2-driven priorities (streaming stitching, VTU, auto-detection)

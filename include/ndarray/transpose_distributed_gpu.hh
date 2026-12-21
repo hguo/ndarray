@@ -9,139 +9,149 @@
 #include <ndarray/error.hh>
 #include <mpi.h>
 #include <cuda_runtime.h>
+#include <vector>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace ftk {
 namespace detail {
 
 /**
+ * @file transpose_distributed_gpu.hh
+ * @brief GPU+MPI distributed transpose (multi-GPU clusters)
+ *
+ * IMPLEMENTATION NOTE — CPU STAGING:
+ * Current implementation **stages pack/unpack through CPU memory** even when
+ * GPU-aware MPI is available. That is, extraction of the transposed region
+ * and scatter into the output are performed on the host using the shared
+ * helpers pack_transposed_region()/unpack_transposed_region() from
+ * transpose_distributed.hh, then copied to/from device with cudaMemcpy.
+ * Only the MPI communication step can use GPU pointers directly (if
+ * GPU-aware MPI is detected).
+ *
+ * Why: true GPU-direct pack/unpack requires custom CUDA kernels that map
+ * global lattice coordinates to device memory offsets. Those kernels are not
+ * yet implemented (see TODO stubs below).
+ *
+ * This is intentional and documented: the header reuses the CPU helpers for
+ * correctness and stability. Future optimization will replace the staging with
+ * the TODO kernels without changing the public API.
+ *
+ * @see STABILIZATION_PLAN.md — Issues 1, 4, 5
+ */
+
+// ---------------------------------------------------------------------------
+// GPU-aware MPI detection
+// ---------------------------------------------------------------------------
+
+/**
  * @brief Check if MPI implementation supports GPU-aware communication
  *
  * GPU-aware MPI allows passing device pointers directly to MPI functions.
- * This is much more efficient than staging through CPU memory.
- *
- * Supported by:
- * - OpenMPI with CUDA support
- * - MVAPICH2-GDR
- * - Cray MPI
- * - IBM Spectrum MPI
+ * Supported by OpenMPI with CUDA support, MVAPICH2-GDR, Cray MPI, etc.
+ * Detection is compile-time only; conservative fallback is false → CPU staging.
  */
 inline bool is_cuda_aware_mpi() {
-  // Check for MPIX_CUDA_AWARE_SUPPORT (if available)
 #if defined(MPIX_CUDA_AWARE_SUPPORT) && MPIX_CUDA_AWARE_SUPPORT
   return true;
 #elif defined(OPEN_MPI) && defined(OMPI_HAVE_MPI_EXT_CUDA) && OMPI_HAVE_MPI_EXT_CUDA
   return true;
 #else
-  // Runtime check: Try to get attribute (may not be portable)
-  // Conservative: return false and use CPU staging
   return false;
 #endif
 }
 
-/**
- * @brief Pack data from GPU array for MPI send (GPU version)
- *
- * Extracts data from specified region and transposes it on GPU before
- * packing for communication.
- *
- * @param input Input array on GPU
- * @param global_region_original Region to extract (original coordinates)
- * @param axes Transpose permutation
- * @param d_buffer Device buffer for packed data
- * @param h_buffer Host buffer (for CPU staging if needed)
- * @param use_gpu_direct If true, pack to device buffer; if false, to host
- */
-template <typename T, typename StoragePolicy>
-void pack_transposed_region_gpu(const ndarray<T, StoragePolicy>& input,
-                                 const lattice& global_region_original,
-                                 const std::vector<size_t>& axes,
-                                 T* d_buffer,
-                                 T* h_buffer,
-                                 bool use_gpu_direct) {
-  const size_t nd = input.nd();
-  const size_t n_elems = global_region_original.n();
+// ---------------------------------------------------------------------------
+// Future GPU packing/unpacking kernels (stubs)
+// ---------------------------------------------------------------------------
 
-  if (n_elems == 0) return;
+#ifdef __CUDACC__
+// TODO(GPU+MPI): Implement true device-side pack/unpack kernels.
+// These would avoid the CPU staging currently used in Phases 3 and 5 below.
+// Prototype for future work:
+//
+// template <typename T>
+// __global__ void pack_transposed_region_kernel(
+//     const T* __restrict__ d_input, T* __restrict__ d_packed,
+//     const size_t* __restrict__ input_strides,
+//     const size_t* __restrict__ region_starts,
+//     const size_t* __restrict__ region_sizes,
+//     const size_t* __restrict__ axes,
+//     size_t n_elems, int ndim);
+//
+// template <typename T>
+// __global__ void unpack_transposed_region_kernel(
+//     T* __restrict__ d_output, const T* __restrict__ d_packed,
+//     const size_t* __restrict__ output_strides,
+//     const size_t* __restrict__ region_starts,
+//     const size_t* __restrict__ region_sizes,
+//     size_t n_elems, int ndim);
+//
+// Until implemented, pack_transposed_region() / unpack_transposed_region()
+// from transpose_distributed.hh are reused via host staging. See
+// transpose_distributed_gpu() Phases 3 and 5.
+#endif // __CUDACC__
 
-  // Create temporary array for the region on GPU
-  std::vector<size_t> region_dims(nd);
-  for (size_t i = 0; i < nd; i++) {
-    region_dims[i] = global_region_original.size(i);
-  }
-
-  ndarray<T, StoragePolicy> region;
-  region.reshapef(region_dims);
-  region.to_device(NDARRAY_DEVICE_CUDA, input.get_device_id());
-
-  // Extract region from input (on GPU)
-  const T* d_input = static_cast<const T*>(input.get_devptr());
-  T* d_region = static_cast<T*>(region.get_devptr());
-
-  // Copy region elements (could optimize with custom CUDA kernel)
-  std::vector<size_t> idx(nd);
-  const lattice& local_core = input.local_core();
-
-  // For now, stage through CPU for extraction
-  // TODO: Optimize with GPU kernel for extraction
-  std::vector<T> temp_extract(n_elems);
-  size_t extract_idx = 0;
-
-  for (size_t linear = 0; linear < n_elems; linear++) {
-    size_t tmp = linear;
-    for (size_t d = 0; d < nd; d++) {
-      idx[d] = global_region_original.start(d) + (tmp % global_region_original.size(d));
-      tmp /= global_region_original.size(d);
-    }
-
-    if (input.is_local(idx)) {
-      auto local_idx = input.global_to_local(idx);
-      // Would need to access GPU memory here - for now stage through CPU
-    }
-  }
-
-  // Alternative: Copy entire region to host, pack, and optionally copy back
-  // This is the CPU staging path
-  if (!use_gpu_direct) {
-    // Pack on CPU
-    pack_transposed_region(input, global_region_original, axes,
-                          std::vector<T>(h_buffer, h_buffer + n_elems));
-  } else {
-    // Pack to GPU buffer (more complex, needs GPU kernel)
-    // For now, pack on CPU and copy to GPU
-    std::vector<T> temp_buffer;
-    pack_transposed_region(input, global_region_original, axes, temp_buffer);
-    CUDA_CHECK(cudaMemcpy(d_buffer, temp_buffer.data(),
-                         n_elems * sizeof(T), cudaMemcpyHostToDevice));
+// Consolidated validation for GPU+MPI path (reuses distributed checks + CUDA nd limit)
+inline void validate_transpose_axes_gpu_mpi(size_t nd, const std::vector<size_t>& axes) {
+  // Reuse distributed validation for size/unique/range
+  validate_transpose_axes_distributed(nd, axes);
+  // CUDA N-D kernel limit (16 dims) applies to GPU+MPI path as well
+  if (nd > TRANSPOSE_CUDA_MAX_ND) {
+    throw invalid_operation("transpose_distributed_gpu: nd=" + std::to_string(nd) +
+                            " exceeds GPU kernel limit of " + std::to_string(TRANSPOSE_CUDA_MAX_ND) +
+                            " (CPU fallback available via plain distributed transpose)");
   }
 }
+
+// ---------------------------------------------------------------------------
+// Main GPU+MPI transpose
+// ---------------------------------------------------------------------------
 
 /**
  * @brief Transpose distributed array with GPU acceleration
  *
- * Handles transpose of arrays that are both:
- * - Distributed across MPI ranks
- * - Stored on GPU devices
+ * Handles transpose of arrays that are both distributed across MPI ranks and
+ * stored on GPU devices. Currently **pack/unpack always stages through CPU**
+ * (see file header). Two logical modes exist for communication:
+ *  1. GPU-aware MPI (if detected): MPI_Isend/Irecv receive device pointers.
+ *     Pack still stages CPU→GPU before send; unpack stages GPU→CPU after recv.
+ *  2. CPU staging (fallback): entire array copied host→distributed transpose→host→device.
  *
- * Two modes:
- * 1. GPU-aware MPI: Direct GPU-to-GPU communication
- * 2. CPU staging: GPU → CPU → MPI → CPU → GPU
+ * Both modes are correct; mode 1 saves one host round-trip for communication
+ * but not for pack/unpack. True GPU-direct pack/unpack requires the TODO kernels.
  *
- * @param input Distributed array on GPU
- * @param axes Transpose permutation
- * @return Transposed distributed array on GPU
+ * Error handling: validates axes (size, duplicates, range, nd>16), checks input
+ * is on CUDA device, checks MPI initialization via rank/nprocs queries, and
+ * throws std::runtime_error with context on CUDA OOM / MPI failures.
  */
 template <typename T, typename StoragePolicy>
 ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePolicy>& input,
                                                      const std::vector<size_t>& axes) {
   const size_t nd = input.nd();
+  if (nd == 0) return input;
+  if (nd == 1) {
+    validate_transpose_axes_gpu_mpi(nd, axes);
+    return input;
+  }
 
-  // Validate
+  // Validate axes + distributed constraints
+  validate_transpose_axes_gpu_mpi(nd, axes);
   validate_distributed_transpose(input, axes);
 
   // Verify input is on GPU
   if (!input.is_on_device() || input.get_device_type() != NDARRAY_DEVICE_CUDA) {
     throw device_error(ERR_NOT_BUILT_WITH_CUDA,
-                      "transpose_distributed_gpu: input must be on CUDA device");
+                      "transpose_distributed_gpu: input must be on CUDA device (is_on_device=" +
+                      std::to_string(input.is_on_device()) + ")");
+  }
+  if (!input.get_devptr()) {
+    throw invalid_operation("transpose_distributed_gpu: input has null device pointer");
+  }
+  if (input.nelem() == 0) {
+    // Empty local core: still need to create output with correct distribution, but skip comm
   }
 
   // Get distribution info
@@ -156,6 +166,12 @@ ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePoli
   int nprocs = input.nprocs();
   int device_id = input.get_device_id();
 
+  // Basic MPI sanity: rank/nprocs should be consistent with comm
+  if (rank < 0 || rank >= nprocs) {
+    throw invalid_operation("transpose_distributed_gpu: invalid MPI rank " + std::to_string(rank) +
+                            " / nprocs " + std::to_string(nprocs));
+  }
+
   // Compute new distribution
   std::vector<size_t> new_global_dims(nd);
   std::vector<size_t> new_decomp(nd);
@@ -169,47 +185,55 @@ ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePoli
 
   // Create output array with new distribution
   ndarray<T, StoragePolicy> output;
-  output.decompose(comm, new_global_dims, nprocs, new_decomp, new_ghost);
+  try {
+    output.decompose(comm, new_global_dims, nprocs, new_decomp, new_ghost);
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("transpose_distributed_gpu: failed to decompose output: ") + e.what());
+  }
 
   const lattice& new_local_core = output.local_core();
   const lattice_partitioner& new_part = output.partitioner();
 
   // Move output to same GPU
-  output.to_device(NDARRAY_DEVICE_CUDA, device_id);
+  try {
+    output.to_device(NDARRAY_DEVICE_CUDA, device_id);
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("transpose_distributed_gpu: failed to allocate GPU output: ") + e.what());
+  }
 
   // Determine if we can use GPU-aware MPI
   const bool use_cuda_aware = is_cuda_aware_mpi();
 
   if (!use_cuda_aware) {
-    // CPU staging path: This is the safe, compatible approach
-    // 1. Copy input to CPU
-    // 2. Use regular distributed transpose
-    // 3. Copy result back to GPU
-
+    // CPU staging path: safe, compatible — input CPU → distributed transpose → GPU
     ndarray<T, StoragePolicy> input_cpu = input;
-    input_cpu.to_host();
+    try {
+      input_cpu.to_host();
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string("transpose_distributed_gpu (CPU staging): to_host failed: ") + e.what());
+    }
 
     auto output_cpu = transpose_distributed(input_cpu, axes);
 
     // Copy back to GPU
     const size_t n_elems = output_cpu.nelem();
-    T* d_output = static_cast<T*>(output.get_devptr());
+    if (n_elems > 0) {
+      T* d_output = static_cast<T*>(output.get_devptr());
+      if (!d_output) throw invalid_operation("transpose_distributed_gpu: output device pointer null after to_device");
+      // Use output (distributed) devptr, not output_cpu's data length? They match by construction.
+      CUDA_CHECK(cudaMemcpy(d_output, output_cpu.data(),
+                           n_elems * sizeof(T), cudaMemcpyHostToDevice));
+    }
 
-    CUDA_CHECK(cudaMemcpy(d_output, output_cpu.data(),
-                         n_elems * sizeof(T), cudaMemcpyHostToDevice));
-
-    // Copy metadata
     output.set_multicomponents(input.multicomponents());
     output.set_has_time(input.has_time());
-
     return output;
   }
 
-  // GPU-aware MPI path: Direct GPU-to-GPU communication
-  // This is more efficient but requires GPU-aware MPI
+  // GPU-aware MPI path: MPI uses device pointers, but pack/unpack still CPU-staged
+  // (see file header — TODO kernels). This saves the global gather/scatter round-trip
+  // but not the per-region pack/unpack.
 
-  std::vector<std::vector<T>> send_buffers_cpu(nprocs);  // Fallback
-  std::vector<std::vector<T>> recv_buffers_cpu(nprocs);
   std::vector<T*> send_buffers_gpu(nprocs, nullptr);
   std::vector<T*> recv_buffers_gpu(nprocs, nullptr);
   std::vector<size_t> send_counts(nprocs, 0);
@@ -221,24 +245,20 @@ ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePoli
     const lattice& target_new_core = new_part.get_core(target_rank);
     lattice target_needs_old = inverse_permute_lattice(target_new_core, axes);
     lattice send_region = compute_intersection(old_local_core, target_needs_old);
-
-    if (send_region.n() > 0) {
-      send_counts[target_rank] = send_region.n();
-    }
+    if (send_region.n() > 0) send_counts[target_rank] = send_region.n();
   }
 
   for (int source_rank = 0; source_rank < nprocs; source_rank++) {
     const lattice& source_old_core = old_part.get_core(source_rank);
     lattice i_need_old = inverse_permute_lattice(new_local_core, axes);
     lattice recv_region_old = compute_intersection(source_old_core, i_need_old);
-
     if (recv_region_old.n() > 0) {
       recv_regions[source_rank] = permute_lattice(recv_region_old, axes);
       recv_counts[source_rank] = recv_region_old.n();
     }
   }
 
-  // Phase 2: Allocate GPU buffers
+  // Phase 2: Allocate GPU buffers (with OOM handling via CUDA_CHECK)
   for (int r = 0; r < nprocs; r++) {
     if (send_counts[r] > 0) {
       CUDA_CHECK(cudaMalloc(&send_buffers_gpu[r], send_counts[r] * sizeof(T)));
@@ -248,85 +268,89 @@ ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePoli
     }
   }
 
-  // Phase 3: Pack data on GPU
+  // Phase 3: Pack data — CURRENTLY CPU-STAGED (TODO: GPU kernel)
+  // Reuses pack_transposed_region() from transpose_distributed.hh for correctness.
+  // Future replacement: launch pack_transposed_region_kernel<<<...>>> directly on d_input.
   for (int target_rank = 0; target_rank < nprocs; target_rank++) {
     if (send_counts[target_rank] > 0) {
       const lattice& target_new_core = new_part.get_core(target_rank);
       lattice target_needs_old = inverse_permute_lattice(target_new_core, axes);
       lattice send_region = compute_intersection(old_local_core, target_needs_old);
-
-      // Pack data (currently stages through CPU, could optimize with GPU kernel)
       std::vector<T> temp_buffer;
-      pack_transposed_region(input, send_region, axes, temp_buffer);
+      try {
+        pack_transposed_region(input, send_region, axes, temp_buffer);
+      } catch (const std::exception& e) {
+        // Cleanup before rethrow
+        for (int rr = 0; rr < nprocs; rr++) {
+          if (send_buffers_gpu[rr]) cudaFree(send_buffers_gpu[rr]);
+          if (recv_buffers_gpu[rr]) cudaFree(recv_buffers_gpu[rr]);
+        }
+        throw std::runtime_error(std::string("transpose_distributed_gpu: pack failed for target_rank ") +
+                                 std::to_string(target_rank) + ": " + e.what());
+      }
       CUDA_CHECK(cudaMemcpy(send_buffers_gpu[target_rank], temp_buffer.data(),
                            temp_buffer.size() * sizeof(T), cudaMemcpyHostToDevice));
     }
   }
 
-  // Phase 4: GPU-aware MPI communication
+  // Phase 4: GPU-aware MPI communication (device pointers)
   MPI_Datatype mpi_type = get_mpi_type<T>();
+  size_t type_size = (mpi_type == MPI_BYTE) ? sizeof(T) : 1;
   std::vector<MPI_Request> requests;
   requests.reserve(2 * nprocs);
 
-  // Post receives (pass GPU pointers directly!)
   for (int source_rank = 0; source_rank < nprocs; source_rank++) {
     if (recv_counts[source_rank] > 0 && source_rank != rank) {
       MPI_Request req;
-      MPI_Irecv(recv_buffers_gpu[source_rank],  // GPU pointer!
-                recv_counts[source_rank],
+      MPI_CHECK(MPI_Irecv(recv_buffers_gpu[source_rank],
+                recv_counts[source_rank] * type_size,
                 mpi_type,
-                source_rank,
-                0,
-                comm,
-                &req);
+                source_rank, 0, comm, &req),
+                "transpose_distributed_gpu: MPI_Irecv (GPU-aware) failed");
       requests.push_back(req);
     }
   }
 
-  // Post sends (pass GPU pointers directly!)
   for (int target_rank = 0; target_rank < nprocs; target_rank++) {
     if (send_counts[target_rank] > 0 && target_rank != rank) {
       MPI_Request req;
-      MPI_Isend(send_buffers_gpu[target_rank],  // GPU pointer!
-                send_counts[target_rank],
+      MPI_CHECK(MPI_Isend(send_buffers_gpu[target_rank],
+                send_counts[target_rank] * type_size,
                 mpi_type,
-                target_rank,
-                0,
-                comm,
-                &req);
+                target_rank, 0, comm, &req),
+                "transpose_distributed_gpu: MPI_Isend (GPU-aware) failed");
       requests.push_back(req);
     }
   }
 
   // Handle self-copy on GPU
   if (send_counts[rank] > 0) {
-    CUDA_CHECK(cudaMemcpy(recv_buffers_gpu[rank],
-                         send_buffers_gpu[rank],
-                         send_counts[rank] * sizeof(T),
-                         cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(recv_buffers_gpu[rank], send_buffers_gpu[rank],
+                         send_counts[rank] * sizeof(T), cudaMemcpyDeviceToDevice));
   }
 
-  // Wait for communication
   if (requests.size() > 0) {
-    MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE);
+    MPI_CHECK(MPI_Waitall(requests.size(), requests.data(), MPI_STATUSES_IGNORE),
+              "transpose_distributed_gpu: MPI_Waitall failed");
   }
 
-  // Phase 5: Unpack received data on GPU
-  T* d_output = static_cast<T*>(output.get_devptr());
-
+  // Phase 5: Unpack received data — CURRENTLY CPU-STAGED (TODO: GPU kernel)
+  // Future: unpack_transposed_region_kernel<<<...>>> writing directly to d_output.
   for (int source_rank = 0; source_rank < nprocs; source_rank++) {
     if (recv_counts[source_rank] > 0) {
-      // Copy from recv buffer to correct position in output
-      // This needs a GPU kernel for proper unpacking
-      // For now, stage through CPU
       std::vector<T> temp_recv(recv_counts[source_rank]);
       CUDA_CHECK(cudaMemcpy(temp_recv.data(), recv_buffers_gpu[source_rank],
-                           recv_counts[source_rank] * sizeof(T),
-                           cudaMemcpyDeviceToHost));
-
-      // Unpack on CPU then copy to GPU
-      // TODO: Optimize with GPU unpacking kernel
-      unpack_transposed_region(output, recv_regions[source_rank], temp_recv);
+                           recv_counts[source_rank] * sizeof(T), cudaMemcpyDeviceToHost));
+      try {
+        unpack_transposed_region(output, recv_regions[source_rank], temp_recv);
+      } catch (const std::exception& e) {
+        for (int rr = 0; rr < nprocs; rr++) {
+          if (send_buffers_gpu[rr]) cudaFree(send_buffers_gpu[rr]);
+          if (recv_buffers_gpu[rr]) cudaFree(recv_buffers_gpu[rr]);
+        }
+        throw std::runtime_error(std::string("transpose_distributed_gpu: unpack failed for source_rank ") +
+                                 std::to_string(source_rank) + ": " + e.what());
+      }
     }
   }
 
@@ -336,7 +360,6 @@ ndarray<T, StoragePolicy> transpose_distributed_gpu(const ndarray<T, StoragePoli
     if (recv_buffers_gpu[r]) CUDA_CHECK(cudaFree(recv_buffers_gpu[r]));
   }
 
-  // Copy metadata
   output.set_multicomponents(input.multicomponents());
   output.set_has_time(input.has_time());
 

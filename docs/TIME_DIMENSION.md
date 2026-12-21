@@ -494,4 +494,4 @@ void read_netcdf_timestep(int ncid, int varid, int t, MPI_Comm comm);
 
 - [MULTICOMPONENT_ARRAYS.md](MULTICOMPONENT_ARRAYS.md) - Component dimensions (ncd)
 - [ARRAY_INDEXING.md](ARRAY_INDEXING.md) - F/C ordering semantics
-- [VTK_TESTS.md](VTK_TESTS.md) - VTK integration (typically time=0 snapshot)
+- [VTK_TESTS.md](archive/VTK_TESTS.md) - VTK integration (typically time=0 snapshot)

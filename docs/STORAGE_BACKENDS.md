@@ -299,3 +299,6 @@ A: No, storage backend selection is compile-time (zero runtime overhead).
 
 **Q: Can I use storage backends without xtensor/Eigen installed?**
 A: Native storage requires no dependencies. xtensor/Eigen storage only compile when libraries are found.
+
+**Q: What about C++23 mdspan?**
+A: A header-only stub lives at `include/ndarray/storage/storage_mdspan.hh` with compile guards (`__has_include(<mdspan>)`). It exposes `ftk::mdspan_storage::container_type<T>` with `data()`/`size()`/`resize()`/`fill()` + `view_c()`/`view_f()` placeholders. Without `<mdspan>` it degrades to `mdspan_storage_unavailable` with a diagnostic. Full enablement (CMake `NDARRAY_HAVE_MDSPAN`, `layout_right`/`layout_left`, interop helpers) is deferred — see [ROADMAP.md](../ROADMAP.md#c23-mdspan-storage-backend).

@@ -402,9 +402,9 @@ int main() {
   for (int t = 0; t < stream.total_timesteps(); t++) {
     auto group = stream.read(t);
 
-    // Access variables
-    auto temp = group->get_arr<float>("temperature");
-    auto pres = group->get_arr<float>("pressure");
+    // Access variables — prefer zero-copy get_ref() (see ZERO_COPY_OPTIMIZATION.md)
+    const auto& temp = group->get_ref<float>("temperature");
+    const auto& pres = group->get_ref<float>("pressure");
 
     std::cout << "Timestep " << t << ": temp[0] = " << temp[0]
               << ", pres[0] = " << pres[0] << "\n";
@@ -555,7 +555,10 @@ int main(int argc, char** argv) {
 
 ### Learn More
 
-- **[Storage Backends](STORAGE_BACKENDS.md)** - Use xtensor or Eigen for computation
+- **[FTK2 Integration](FTK2_INTEGRATION.md)** - How FTK2 uses ndarray streams (copy-pastable YAML for woven/tornado/VTU/ExactPV)
+- **[Synthetic Streams](SYNTHETIC_STREAMS_SUMMARY.md)** - Complete synthetic catalog for FTK2 testing
+- **[Zero-Copy Optimization](ZERO_COPY_OPTIMIZATION.md)** - `get_ref()` for efficient access
+- **[Storage Backends](STORAGE_BACKENDS.md)** - Use xtensor or Eigen for computation (+ mdspan stub)
 - **[Distributed Arrays](DISTRIBUTED_NDARRAY.md)** - Deep dive into MPI parallelism
 - **[GPU Support](GPU_SUPPORT.md)** - Move arrays to/from GPU memory
 - **[Parallel HDF5](PARALLEL_HDF5.md)** - High-performance parallel I/O

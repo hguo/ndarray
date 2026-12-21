@@ -23,6 +23,7 @@
 - **[Parallel HDF5](PARALLEL_HDF5.md)** - MPI-parallel HDF5 I/O
 - **[GPU Support](GPU_SUPPORT.md)** - CUDA, HIP, SYCL
 - **[ADIOS2](archive/ADIOS2_TESTS.md)** - High-performance I/O
+- **[FTK2 Integration](FTK2_INTEGRATION.md)** - Stream YAML, VTU, zero-copy, copy-pastable examples
 
 ### Parallel Computing
 - **[Distributed Arrays](DISTRIBUTED_NDARRAY.md)** - MPI domain decomposition

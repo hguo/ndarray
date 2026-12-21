@@ -11,9 +11,37 @@
 #include <cuda_runtime.h>
 #include <vector>
 #include <algorithm>
+#include <set>
+#include <stdexcept>
+#include <string>
 
 namespace ftk {
 namespace detail {
+
+// Maximum supported dimensions for N-D GPU kernel (stack arrays sized to 16)
+constexpr size_t TRANSPOSE_CUDA_MAX_ND = 16;
+
+inline void validate_transpose_axes_cuda(size_t nd, const std::vector<size_t>& axes) {
+  if (axes.size() != nd) {
+    throw invalid_operation("transpose_cuda: axes size (" + std::to_string(axes.size()) +
+                            ") must match array dimensions (" + std::to_string(nd) + ")");
+  }
+  std::set<size_t> uniq(axes.begin(), axes.end());
+  if (uniq.size() != axes.size()) {
+    throw invalid_operation("transpose_cuda: axes must be unique (no duplicates allowed)");
+  }
+  for (size_t i = 0; i < axes.size(); i++) {
+    if (axes[i] >= nd) {
+      throw invalid_operation("transpose_cuda: axis " + std::to_string(i) + " value " +
+                              std::to_string(axes[i]) + " out of range [0," + std::to_string(nd-1) + "]");
+    }
+  }
+  if (nd > TRANSPOSE_CUDA_MAX_ND) {
+    throw invalid_operation("transpose_cuda: nd=" + std::to_string(nd) +
+                            " exceeds GPU N-D kernel limit of " + std::to_string(TRANSPOSE_CUDA_MAX_ND) +
+                            " dimensions. Consider splitting transpose or using CPU path.");
+  }
+}
 
 #ifdef __CUDACC__
 // Only compile CUDA device code when using nvcc compiler
@@ -136,13 +164,22 @@ template <typename T, typename StoragePolicy>
 void transpose_2d_cuda(const ndarray<T, StoragePolicy>& input,
                        ndarray<T, StoragePolicy>& output) {
 #ifdef __CUDACC__
+  if (input.nd() != 2 || output.nd() != 2) {
+    throw invalid_operation("transpose_2d_cuda: both input and output must be 2D (got " +
+                            std::to_string(input.nd()) + "D and " + std::to_string(output.nd()) + "D)");
+  }
   const size_t height = input.dimf(0);
   const size_t width = input.dimf(1);
+  if (input.nelem() == 0 || output.nelem() == 0) return; // empty array, nothing to do
 
   // Ensure input is on device
   if (!input.is_on_device() || input.get_device_type() != NDARRAY_DEVICE_CUDA) {
     throw device_error(ERR_NOT_BUILT_WITH_CUDA,
-                      "transpose_2d_cuda: input array is not on CUDA device");
+                      "transpose_2d_cuda: input array is not on CUDA device (is_on_device=" +
+                      std::to_string(input.is_on_device()) + ")");
+  }
+  if (!input.get_devptr() || !output.get_devptr()) {
+    throw invalid_operation("transpose_2d_cuda: null device pointer (input or output not allocated)");
   }
 
   // Ensure output is on same device
@@ -180,10 +217,17 @@ void transpose_nd_cuda(const ndarray<T, StoragePolicy>& input,
   const size_t nd = input.nd();
   const size_t n_elems = input.nelem();
 
+  validate_transpose_axes_cuda(nd, axes);
+  if (n_elems == 0) return; // empty array
+  if (!input.get_devptr() || !output.get_devptr()) {
+    throw invalid_operation("transpose_nd_cuda: null device pointer");
+  }
+
   // Ensure input is on device
   if (!input.is_on_device() || input.get_device_type() != NDARRAY_DEVICE_CUDA) {
     throw device_error(ERR_NOT_BUILT_WITH_CUDA,
-                      "transpose_nd_cuda: input array is not on CUDA device");
+                      "transpose_nd_cuda: input array is not on CUDA device (is_on_device=" +
+                      std::to_string(input.is_on_device()) + ")");
   }
 
   // Ensure output is on same device
@@ -253,6 +297,30 @@ template <typename T, typename StoragePolicy>
 ndarray<T, StoragePolicy> transpose_cuda(const ndarray<T, StoragePolicy>& input,
                                          const std::vector<size_t>& axes) {
   const size_t nd = input.nd();
+  if (nd == 0) return input; // scalar: return copy
+  if (nd == 1) return input; // 1D: identity (single dim, axes should be {0})
+
+  validate_transpose_axes_cuda(nd, axes);
+
+  if (!input.is_on_device() || input.get_device_type() != NDARRAY_DEVICE_CUDA) {
+    throw device_error(ERR_NOT_BUILT_WITH_CUDA,
+                      "transpose_cuda: input must be on CUDA device (got is_on_device=" +
+                      std::to_string(input.is_on_device()) + ")");
+  }
+
+  // Handle empty array (zero-sized dimension) without launching kernels
+  if (input.nelem() == 0) {
+    std::vector<size_t> output_dims(nd);
+    for (size_t i = 0; i < nd; i++) output_dims[i] = input.dimf(axes[i]);
+    ndarray<T, StoragePolicy> output;
+    output.reshapef(output_dims);
+    output.set_multicomponents(input.multicomponents());
+    output.set_has_time(input.has_time());
+    // Preserve device placement even for empty arrays
+    if (input.is_on_device())
+      output.to_device(NDARRAY_DEVICE_CUDA, input.get_device_id());
+    return output;
+  }
 
   // Compute output dimensions
   std::vector<size_t> output_dims(nd);
@@ -262,14 +330,26 @@ ndarray<T, StoragePolicy> transpose_cuda(const ndarray<T, StoragePolicy>& input,
 
   // Create output array
   ndarray<T, StoragePolicy> output;
-  output.reshapef(output_dims);
+  try {
+    output.reshapef(output_dims);
+  } catch (const std::bad_alloc& e) {
+    throw std::runtime_error("transpose_cuda: out of memory allocating output array (" +
+                             std::to_string(input.nelem()) + " elements): " + e.what());
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("transpose_cuda: failed to allocate output: ") + e.what());
+  }
 
   // Copy metadata
   output.set_multicomponents(input.multicomponents());
   output.set_has_time(input.has_time());
 
-  // Move output to device
-  output.to_device(NDARRAY_DEVICE_CUDA, input.get_device_id());
+  // Move output to device (may throw device_error on OOM)
+  try {
+    output.to_device(NDARRAY_DEVICE_CUDA, input.get_device_id());
+  } catch (const std::exception& e) {
+    throw std::runtime_error(std::string("transpose_cuda: failed to allocate GPU output (") +
+                             std::to_string(input.nelem() * sizeof(T)) + " bytes): " + e.what());
+  }
 
   // Dispatch to appropriate kernel
   if (nd == 2 && axes[0] == 1 && axes[1] == 0) {

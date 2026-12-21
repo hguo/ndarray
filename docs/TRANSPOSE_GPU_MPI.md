@@ -112,30 +112,36 @@ GPU 0            GPU 1            GPU 2            GPU 3
 Rank 0           Rank 1           Rank 2           Rank 3
 ```
 
-### Two Modes
+### Two Modes (Current Implementation Note)
 
-#### 1. GPU-Aware MPI (Recommended)
+> **ℹ️ Implementation Reality (2026-02-25):** Pack/unpack currently **always stages through CPU**
+> even when GPU-aware MPI is used for communication. Only the `MPI_Isend`/`MPI_Irecv`
+> step can use device pointers directly. True GPU-direct pack/unpack requires custom
+> CUDA kernels (see `transpose_distributed_gpu.hh` TODO stubs) and is tracked as
+> future work in `STABILIZATION_PLAN.md`.
 
-**Direct GPU-to-GPU communication:**
+#### 1. GPU-Aware MPI (Communication Only)
+
+**GPU pointers passed to MPI, but pack still CPU-staged:**
 ```
-Rank 0 GPU → Network → Rank 1 GPU
-   (no CPU staging)
+Pack on CPU → H2D → Rank 0 GPU --MPI(GPU ptr)--> Rank 1 GPU → D2H → Unpack on CPU
+   (staging for pack/unpack)         (GPU-aware)              (staging)
 ```
 
 **Advantages:**
-- ✅ Designed for optimal performance
-- ✅ Avoids CPU-GPU staging overhead
-- ✅ Potential for lower latency
+- Communication avoids extra host copy
+- Potential for lower latency with RDMA interconnect
 
 **Requirements:**
-- GPU-aware MPI build
-- RDMA-capable interconnect (InfiniBand/NVLink)
+- GPU-aware MPI build (OpenMPI+CUDA, MVAPICH2-GDR, etc.)
+- RDMA-capable interconnect (InfiniBand/NVLink) for benefit
 
-#### 2. CPU Staging (Fallback)
+#### 2. CPU Staging (Full Fallback)
 
 **Communication through CPU:**
 ```
 Rank 0 GPU → CPU → Network → CPU → Rank 1 GPU
+   (full array to_host → distributed transpose → to_device)
 ```
 
 **Advantages:**
@@ -144,19 +150,17 @@ Rank 0 GPU → CPU → Network → CPU → Rank 1 GPU
 - ✅ Automatic fallback
 
 **Disadvantages:**
-- ❌ Requires CPU-GPU staging
-- ❌ Additional transfer overhead
-- ❌ May be slower than GPU-aware MPI
+- ❌ Requires CPU-GPU staging for both pack and communication
 
 ### Algorithm
 
-1. **Validation**: Check transpose is valid for distributed arrays
+1. **Validation**: Check transpose is valid (axes bounds, nd≤16, component/time constraints)
 2. **Compute new distribution**: Permute decomposition pattern
 3. **Allocate output**: Create distributed array on GPU
 4. **Determine communication**: Calculate send/recv regions
-5. **Pack data**: Extract regions (on GPU if possible)
-6. **Communicate**: MPI send/recv (GPU-direct or CPU-staged)
-7. **Unpack data**: Write to output (on GPU if possible)
+5. **Pack data**: Extract regions — **currently CPU-staged** via `pack_transposed_region()` + `cudaMemcpy` (TODO: GPU kernel)
+6. **Communicate**: MPI send/recv — GPU-aware (device ptr) if available, else CPU-staged
+7. **Unpack data**: Write to output — **currently CPU-staged** `cudaMemcpy` + `unpack_transposed_region()` (TODO: GPU kernel)
 8. **Update metadata**: Copy multicomponents, has_time flags
 
 ## Usage Examples
@@ -571,9 +575,9 @@ t2.to_host();  // One transfer at end
 
 ### 3. Use GPU-Aware MPI When Possible
 
-- 3-4× faster than CPU staging
+- Communication step can be faster with GPU-aware MPI (actual speedup depends on interconnect)
 - Build MPI with CUDA support
-- Check at runtime with detection
+- Check at runtime with detection (note: pack/unpack still CPU-staged; see limitation above)
 
 ### 4. Load Balance
 

@@ -580,5 +580,5 @@ int main() {
 ## See Also
 
 - [error.hh](../include/ndarray/error.hh) - Exception class definitions
-- [CRITICAL_ANALYSIS.md](../CRITICAL_ANALYSIS.md) - Error handling design critique
+- [CRITICAL_ANALYSIS.md](progress/CRITICAL_ANALYSIS.md) - Error handling design critique
 - [C++ Exception Handling Best Practices](https://isocpp.org/wiki/faq/exceptions)
