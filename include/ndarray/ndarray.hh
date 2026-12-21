@@ -422,6 +422,15 @@ public: // i/o for vtk image data
   void from_vtk_array(vtkSmartPointer<vtkAbstractArray> d);
   void from_vtk_data_array(vtkSmartPointer<vtkDataArray> d);
   vtkSmartPointer<vtkImageData> to_vtk_image_data(std::string varname=std::string()) const;
+  /**
+   * @brief Zero-copy variant of to_vtk_image_data(): wraps ndarray storage via SetVoidArray.
+   *
+   * No memcpy: the vtkImageData's scalars share the ndarray buffer. See
+   * ndarray_base::to_vtk_data_array_zero_copy() for lifecycle contract:
+   * the ndarray must outlive the returned vtkImageData (and any pipeline
+   * that holds it). Mutation via VTK aliases ndarray storage.
+   */
+  vtkSmartPointer<vtkImageData> to_vtk_image_data_zero_copy(std::string varname=std::string()) const;
   // vtkSmartPointer<vtkDataArray> to_vtk_data_array(std::string varname=std::string()) const;  // moved to base
 
   template <typename VTK_REGULAR_DATA=vtkImageData> /*vtkImageData, vtkRectilinearGrid, or vtkStructuredGrid*/
@@ -1221,6 +1230,33 @@ inline vtkSmartPointer<vtkImageData> ndarray<T, StoragePolicy>::to_vtk_image_dat
   }
   
   d->GetPointData()->SetScalars(to_vtk_data_array(varname));
+
+  return d;
+}
+
+template<typename T, typename StoragePolicy>
+inline vtkSmartPointer<vtkImageData> ndarray<T, StoragePolicy>::to_vtk_image_data_zero_copy(std::string varname) const
+{
+  vtkSmartPointer<vtkImageData> d = vtkImageData::New();
+
+  if (n_component_dims == 1) { // vector field
+    if (nd() == 3) d->SetDimensions(shapef(1), shapef(2), 1);
+    else if (nd() == 4) d->SetDimensions(shapef(1), shapef(2), shapef(3));
+
+    if (varname.empty()) varname = "vector";
+  } else if (n_component_dims == 2) { // tensor field
+    if (nd() == 4) d->SetDimensions(shapef(2), shapef(3), 1);
+    else if (nd() == 5) d->SetDimensions(shapef(2), shapef(3), shapef(4));
+
+    if (varname.empty()) varname = "tensor";
+  } else { // scalar field (n_component_dims == 0)
+    if (nd() == 2) d->SetDimensions(shapef(0), shapef(1), 1);
+    else if (nd() == 3) d->SetDimensions(shapef(0), shapef(1), shapef(2));
+
+    if (varname.empty()) varname = "scalar";
+  }
+
+  d->GetPointData()->SetScalars(to_vtk_data_array_zero_copy(varname));
 
   return d;
 }

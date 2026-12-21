@@ -382,6 +382,38 @@ public: // vtk data array
   static std::shared_ptr<ndarray_base> new_from_vtk_data_array(vtkSmartPointer<vtkDataArray> da);
   static std::shared_ptr<ndarray_base> new_from_vtk_image_data(vtkSmartPointer<vtkImageData> da, const std::string varname);
   vtkSmartPointer<vtkDataArray> to_vtk_data_array(std::string varname=std::string()) const;
+  /**
+   * @brief Zero-copy wrap: create vtkDataArray that directly references ndarray storage via SetVoidArray.
+   *
+   * This is zero-copy: no allocation or memcpy. The returned VTK array shares the ndarray's buffer
+   * (VTK calls SetVoidArray(ptr, nelem(), 1) with save=1, so VTK will NOT free the memory).
+   *
+   * Lifecycle contract: The ndarray (and its underlying storage) MUST outlive the returned vtkDataArray
+   * and any vtkImageData/vtkDataSet that holds it. If the ndarray is destroyed while VTK still
+   * references its buffer, access is undefined (use-after-free).
+   *
+   * Typical safe patterns:
+   * @code
+   * // Stack: keep ndarray alive for VTK pipeline duration
+   * ftk::ndarray<double> arr; arr.reshapef(3,32,32,32); ...
+   * auto vtkArr = arr.to_vtk_data_array_zero_copy("velocity");
+   * auto vti = arr.to_vtk_image_data_zero_copy("velocity"); // vti holds ref to vtkArr
+   * // use vti/vtkArr while arr is in scope
+   *
+   * // Shared ownership via group: group must outlive VTK
+   * auto g = stream.read(t); // shared_ptr<group> holds ndarray storage
+   * auto &arrRef = g->get_ref<double>("velocity");
+   * auto vtkArr = arrRef.to_vtk_data_array_zero_copy("velocity");
+   * // keep g alive while using vtkArr
+   * @endcode
+   *
+   * For mutable access: modifying data via VTK's GetVoidPointer will mutate the ndarray storage
+   * (they alias the same memory). This is intentional for zero-copy in-place pipelines.
+   *
+   * @param varname Name for the VTK array (passed to SetName).
+   * @return vtkDataArray wrapping ndarray storage (zero-copy, save=1).
+   */
+  vtkSmartPointer<vtkDataArray> to_vtk_data_array_zero_copy(std::string varname=std::string()) const;
   virtual int vtk_data_type() const = 0;
 #endif
 
@@ -682,6 +714,30 @@ inline vtkSmartPointer<vtkDataArray> ndarray_base::to_vtk_data_array(std::string
     throw vtk_error(ERR_NDARRAY_MULTIDIMENSIONAL_COMPONENTS, "VTK output only supports one dimension for components (vectors/tensors with >1D components not supported)");
   }
   memcpy(d->GetVoidPointer(0), this->pdata(), elem_size() * nelem()); // nelem());
+  return d;
+}
+
+inline vtkSmartPointer<vtkDataArray> ndarray_base::to_vtk_data_array_zero_copy(std::string varname) const
+{
+  vtkSmartPointer<vtkDataArray> d = vtkDataArray::CreateDataArray(this->vtk_data_type());
+  if (varname.length() > 0)
+    d->SetName(varname.c_str());
+
+  if (n_component_dims == 1) {
+    d->SetNumberOfComponents(static_cast<int>(shapef(0)));
+    // Zero-copy: wrap existing buffer via SetVoidArray(ptr, nelem, save=1).
+    // SetVoidArray sets Size/MaxId; GetNumberOfTuples() == Size / NumberOfComponents.
+    // Order: SetNumberOfComponents first, then SetVoidArray (which sets Size).
+    d->SetVoidArray(const_cast<void*>(this->pdata()),
+                    static_cast<vtkIdType>(nelem()), 1);
+  } else if (n_component_dims == 0) {
+    d->SetNumberOfComponents(1);
+    d->SetVoidArray(const_cast<void*>(this->pdata()),
+                    static_cast<vtkIdType>(nelem()), 1);
+  } else {
+    throw vtk_error(ERR_NDARRAY_MULTIDIMENSIONAL_COMPONENTS,
+                    "VTK output only supports one dimension for components (vectors/tensors with >1D components not supported)");
+  }
   return d;
 }
 #endif

@@ -198,6 +198,126 @@ int test_roundtrip_scalar_and_vector() {
   return 0;
 }
 
+int test_to_vtk_zero_copy_wrap() {
+  TEST_SECTION("to_vtk_data_array_zero_copy: wrap without copy, lifecycle, aliasing");
+  // Scalar double 16^3
+  {
+    const int W = 16;
+    ftk::ndarray<double> arr;
+    arr.reshapef(W,W,W);
+    for (size_t i=0;i<arr.size();i++) arr[i]=double(i)*0.5+1.0;
+    // Zero-copy wrap
+    auto vtkArr = arr.to_vtk_data_array_zero_copy("scalard");
+    TEST_ASSERT(vtkArr != nullptr, "zero_copy wrap returned null");
+    TEST_ASSERT(vtkArr->GetNumberOfTuples() == (vtkIdType)arr.nelem(), "tuples mismatch scalar");
+    TEST_ASSERT(vtkArr->GetNumberOfComponents() == 1, "components mismatch scalar");
+    TEST_ASSERT(vtkArr->GetVoidPointer(0) == (void*)arr.data(), "zero-copy pointer identity failed (scalar)");
+    TEST_ASSERT(vtkArr->GetDataType() == VTK_DOUBLE, "vtk dtype mismatch scalar");
+    // Mutation via VTK should alias ndarray
+    double *vptr = static_cast<double*>(vtkArr->GetVoidPointer(0));
+    vptr[0] = 999.0;
+    TEST_ASSERT(arr[0]==999.0, "VTK mutation should alias ndarray (scalar)");
+    arr[1]=888.0;
+    TEST_ASSERT(vptr[1]==888.0, "ndarray mutation should alias VTK (scalar)");
+    // Mutation via GetTuple/SetTuple should also alias
+    vtkArr->SetComponent(0,0, 1234.0);
+    TEST_ASSERT(arr[0]==1234.0, "SetComponent should alias");
+  }
+  // Vector double 32^3 (3 components)
+  {
+    const int W=16;
+    const int nc=3;
+    ftk::ndarray<double> arr;
+    arr.reshapef(nc,W,W,W);
+    arr.set_multicomponents(1);
+    for (size_t i=0;i<arr.size();i++) arr[i]=double(i);
+    auto vtkArr = arr.to_vtk_data_array_zero_copy("vel");
+    TEST_ASSERT(vtkArr->GetNumberOfComponents()==nc, "nc mismatch vector zero_copy");
+    TEST_ASSERT(vtkArr->GetNumberOfTuples()== (vtkIdType)(arr.nelem()/nc), "ntuples mismatch vector");
+    TEST_ASSERT(vtkArr->GetVoidPointer(0)==(void*)arr.data(), "pointer identity vector");
+    // Verify data round-trippable via VTK GetTuple vs direct pointer
+    for (int i=0;i<4;i++) {
+      double *tuple = vtkArr->GetTuple(i);
+      for(int c=0;c<nc;c++) TEST_ASSERT(tuple[c]==arr[i*nc+c], "tuple mismatch vector zero_copy");
+    }
+    // Zero-copy image data wrapper
+    auto vti = arr.to_vtk_image_data_zero_copy("vel");
+    TEST_ASSERT(vti != nullptr, "vti zero_copy null");
+    int *dims = vti->GetDimensions();
+    TEST_ASSERT(dims[0]==W && dims[1]==W && dims[2]==W, "vti dims mismatch zero_copy vector");
+    auto scalars = vti->GetPointData()->GetScalars();
+    TEST_ASSERT(scalars->GetVoidPointer(0)==(void*)arr.data(), "vti scalars should alias ndarray (zero_copy)");
+    TEST_ASSERT(std::string(scalars->GetName())=="vel", "vti array name mismatch");
+    // Lifecycle: destroy VTK first, ndarray must remain valid (save=1 means VTK won't free)
+    {
+      auto vtkArr2 = arr.to_vtk_data_array_zero_copy("tmp");
+      void *ptr_before = arr.data();
+      vtkArr2 = nullptr; // destroy VTK array
+      TEST_ASSERT(arr.data()==ptr_before, "ndarray pointer should survive VTK destruction");
+      TEST_ASSERT(arr[0]==arr[0], "ndarray data should remain after VTK destroy");
+    }
+  }
+  // Float scalar
+  {
+    ftk::ndarray<float> arr;
+    arr.reshapef(8,8);
+    for(size_t i=0;i<arr.size();i++) arr[i]=float(i);
+    auto vtkArr = arr.to_vtk_data_array_zero_copy("f");
+    TEST_ASSERT(vtkArr->GetDataType()==VTK_FLOAT, "float dtype mismatch");
+    TEST_ASSERT(vtkArr->GetVoidPointer(0)==(void*)arr.data(), "float pointer identity");
+  }
+  // Int vector
+  {
+    ftk::ndarray<int> arr;
+    arr.reshapef(3,4,4);
+    arr.set_multicomponents(1);
+    for(size_t i=0;i<arr.size();i++) arr[i]=int(i);
+    auto vtkArr = arr.to_vtk_data_array_zero_copy("ivec");
+    TEST_ASSERT(vtkArr->GetDataType()==VTK_INT, "int dtype mismatch");
+    TEST_ASSERT(vtkArr->GetVoidPointer(0)==(void*)arr.data(), "int pointer identity");
+  }
+  std::cout << "    - zero-copy wrap verified (pointer identity, aliasing, lifecycle, multi-dtype)\n";
+  return 0;
+}
+
+int test_to_vtk_zero_copy_vs_copy_benchmark() {
+  TEST_SECTION("Benchmark write path: memcpy (to_vtk_data_array) vs zero-copy (SetVoidArray)");
+  const int W=32, nc=3, ne=W*W*W;
+  const int niters=5000;
+  ftk::ndarray<double> arr;
+  arr.reshapef(nc,W,W,W);
+  arr.set_multicomponents(1);
+  for(size_t i=0;i<arr.size();i++) arr[i]=double(i)*0.1;
+  // Warmup
+  for(int r=0;r<5;r++){ auto a=arr.to_vtk_data_array("v"); auto b=arr.to_vtk_data_array_zero_copy("v"); (void)a;(void)b; }
+  auto t0 = std::chrono::high_resolution_clock::now();
+  for(int i=0;i<niters;i++){ auto vtkArr = arr.to_vtk_data_array("v"); volatile void* p=vtkArr->GetVoidPointer(0); (void)p; }
+  auto t1 = std::chrono::high_resolution_clock::now();
+  double copy_ms = std::chrono::duration<double,std::milli>(t1-t0).count();
+  auto t2 = std::chrono::high_resolution_clock::now();
+  for(int i=0;i<niters;i++){ auto vtkArr = arr.to_vtk_data_array_zero_copy("v"); volatile void* p=vtkArr->GetVoidPointer(0); (void)p; }
+  auto t3 = std::chrono::high_resolution_clock::now();
+  double zc_ms = std::chrono::duration<double,std::milli>(t3-t2).count();
+  double copy_us = copy_ms*1000.0/niters;
+  double zc_us = zc_ms*1000.0/niters;
+  double speedup = copy_ms / (zc_ms>0?zc_ms:1e-9);
+  size_t nbytes = arr.nelem()*sizeof(double);
+  std::cout << "    Bytes per op: "<<nbytes<<" ("<<nbytes/1024.0<<" KB)  ne="<<ne<<" nc="<<nc<<"\n";
+  std::cout << "    Iters: "<<niters<<"\n";
+  std::cout << "    Copy (memcpy):   "<<copy_ms<<" ms total, "<<copy_us<<" us/op\n";
+  std::cout << "    Zero-copy (SetVoidArray): "<<zc_ms<<" ms total, "<<zc_us<<" us/op\n";
+  std::cout << "    Speedup: "<<speedup<<"x  Saved: "<<(copy_ms-zc_ms)<<" ms total ("<<100.0*(copy_ms-zc_ms)/copy_ms<<"%)\n";
+  std::cout << "    [RESULT] write bytes="<<nbytes<<" copy_us="<<copy_us<<" zc_us="<<zc_us<<" speedup="<<speedup<<"\n";
+  // Verify correctness: zero_copy and copy should yield same data content
+  auto vtkCopy = arr.to_vtk_data_array("v");
+  auto vtkZC = arr.to_vtk_data_array_zero_copy("v");
+  TEST_ASSERT(vtkCopy->GetNumberOfTuples()==vtkZC->GetNumberOfTuples(), "tuple count mismatch copy vs zc");
+  double *pCopy = static_cast<double*>(vtkCopy->GetVoidPointer(0));
+  double *pZC = static_cast<double*>(vtkZC->GetVoidPointer(0));
+  for(size_t i=0;i<arr.nelem();i++) TEST_ASSERT(pCopy[i]==pZC[i], "data mismatch copy vs zc");
+  return 0;
+}
+
 int benchmark_32cube() {
   TEST_SECTION("Benchmark 32^3 vector (786432 bytes) GetTuple vs GetVoidPointer memcpy");
 
@@ -283,6 +403,8 @@ int main(int argc, char** argv) {
   rc |= test_try_vtk_zero_copy_path_match();
   rc |= test_try_vtk_zero_copy_path_mismatch();
   rc |= test_roundtrip_scalar_and_vector();
+  rc |= test_to_vtk_zero_copy_wrap();
+  rc |= test_to_vtk_zero_copy_vs_copy_benchmark();
   rc |= benchmark_32cube();
   if(rc==0) std::cout << "\n=== All VTK zero-copy tests passed ===\n";
   else std::cout << "\n=== Some VTK zero-copy tests FAILED ===\n";

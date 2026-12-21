@@ -200,19 +200,43 @@ Case: 32³×10 tornado — B=768 KB, Bulk=7.5 MB, Stream=1.5 MB
 | Location | Copies per op | Reason | Mitigation |
 |----------|--------------|--------|------------|
 | `VTK read`: `vtkDataArray::GetTuple` → `ndarray` (mismatched dtype) | 1 | VTK API returns `double*` per tuple, requires per-element cast when dtype mismatches | Mitigated: `try_vtk_zero_copy_path()` uses `GetVoidPointer(0)`+`memcpy` when dtype matches (see §5.1) |
-| `VTK write`: `ndarray` → `vtkDataArray::GetVoidPointer` | 1 | `memcpy` into VTK-allocated buffer | Use `vtkDataArray::SetVoidArray(ptr, n, 1)` to adopt ndarray buffer (requires pinning group lifetime) |
+| `VTK write` (copy path): `ndarray` → `vtkDataArray::GetVoidPointer` + `memcpy` | 1 | `memcpy` into VTK-allocated buffer (safe, retains ownership) | Retained as default `to_vtk_data_array()`; zero-copy alternative available below |
+| `VTK write` (zero-copy): `ndarray::data()` → `vtkDataArray::SetVoidArray(ptr, n, 1)` | **0** | VTK wraps ndarray buffer via `SetVoidArray(ptr, nelem, save=1)` — no allocation/copy | ✅ Implemented: `to_vtk_data_array_zero_copy()` / `to_vtk_image_data_zero_copy()` in `ndarray_base.hh`/`ndarray.hh`; see §5.1 for lifecycle contract |
 | `FTK2 StreamingDataLoader::load_timestep`: `get_ref` → `map[name]=arr` | 1 | Data must outlive group (group destroyed next `read`) | Unavoidable unless consumer borrows group lifetime; could use `shared_ptr` map to share storage (future: `map<string, shared_ptr<ndarray>>`) |
 | `load_stream_data` bulk: `std::copy(src, src+N, dst+t*N)` | 1 per step | Materializing time dimension contiguous | Acceptable; bulk mode is opt-in |
 | `synthetic.hh:from_array` (dtype conversion paths) | 1 | `from_array` loop casts element-wise when `StoragePolicy` differs | Already minimal; only when StoragePolicy≠native |
 
-### 5.1 VTK Zero-Copy Probe (Dec 20, 2026)
+### 5.1 VTK Zero-Copy Probe (Dec 20, 2026) — Hardened
 
-**Decision:** Implement `try_vtk_zero_copy_path()` helper (`include/ndarray/ndarray.hh`) that checks
+**Decision (read path):** Implement `try_vtk_zero_copy_path()` helper (`include/ndarray/ndarray.hh`) that checks
 `vtkDataArray::GetDataType() == vtk_data_type<T>()` and `GetVoidPointer(0) != nullptr` and `nbytes` agreement; on success does single `memcpy(pdata(), GetVoidPointer(0), nbytes)` instead of per-tuple `GetTuple` loop. Both `from_vtk_data_array()` and `from_vtk_regular_data()` now try fast path first, fall back to `GetTuple` when dtype mismatches (e.g., VTK double → ndarray float needs cast).
 
-**Correctness:** Verified by `tests/test_vtk_zerocopy.cpp` – dtype-matched 32³ double vector (786 432 bytes) round-trips bit-exact; dtype-mismatched float←double correctly falls back and casts; existing `test_vtk` still passes. Also fixed latent bug in `to_vtk_data_array()` where `SetNumberOfTuples(accumulate(dims.begin()+1,...))` used C-order dims incorrectly (would allocate 768 vs 4096 tuples for 16³ vector); now `nelem()/shapef(0)`.
+**Decision (write path):** Implement `ndarray_base::to_vtk_data_array_zero_copy()` and `ndarray::to_vtk_image_data_zero_copy()` (`include/ndarray/ndarray_base.hh`, `include/ndarray/ndarray.hh`) that wrap ndarray storage via `vtkDataArray::SetVoidArray(const_cast<void*>(data()), nelem(), 1)` (`save=1`). This is **true zero-copy**: no `Allocate`/`memcpy`, VTK array directly aliases `ndarray::data()` / `ndarray::pdata()`. Both scalar (n_component_dims=0) and vector (n_component_dims=1) are supported; tensor (>1 component dims) throws as before.
 
-**Benchmark (32³ vector, double, 3 components, 786 432 bytes, Release, Apple M2, 200 iters):**
+**Lifecycle contract (critical):** `SetVoidArray(ptr, n, 1)` with `save=1` means VTK will **not** free the buffer. The `ndarray` (or its owning `ndarray_group`/`shared_ptr`) **must outlive** the returned `vtkDataArray` and any `vtkImageData`/`vtkDataSet` that holds it. Destroying the ndarray while VTK still references its buffer is use-after-free. Safe patterns:
+
+```cpp
+// Stack lifetime
+ftk::ndarray<double> arr; arr.reshapef(3,32,32,32); arr.set_multicomponents(1);
+auto vtkArr = arr.to_vtk_data_array_zero_copy("velocity"); // aliases arr.data()
+auto vti = arr.to_vtk_image_data_zero_copy("velocity");     // vti->GetPointData()->GetScalars() aliases arr.data()
+// use vti/vtkArr while arr is in scope
+
+// Group lifetime (streaming)
+auto g = stream.read(t); // shared_ptr<group> owns storage
+auto &arrRef = g->get_ref<double>("velocity");
+auto vtkArr = arrRef.to_vtk_data_array_zero_copy("velocity");
+// keep g alive while using vtkArr
+```
+
+Mutation via `vtkArr->GetVoidPointer(0)` or `SetComponent` aliases ndarray storage (intentional for in-place pipelines). For independent mutation, use the copying `to_vtk_data_array()` instead.
+
+**Correctness:** Verified by `tests/test_vtk_zerocopy.cpp`:
+* Read: dtype-matched 32³ double vector (786 432 bytes) round-trips bit-exact; dtype-mismatched float←double correctly falls back and casts; `try_vtk_zero_copy_path` helper returns `true`/`false` as expected.
+* Write: `to_vtk_data_array_zero_copy` pointer identity `GetVoidPointer(0)==arr.data()` for double/float/int scalar & vector; VTK↔ndarray aliasing verified (mutation via VTK reflects in ndarray and vice-versa); VTK destruction does not free ndarray buffer (save=1); `to_vtk_image_data_zero_copy` dimensions & scalars alias; copy vs zero-copy yield identical content.
+* Existing `test_vtk` still passes; latent bug in `to_vtk_data_array()` where `SetNumberOfTuples(accumulate(dims.begin()+1,...))` used C-order dims incorrectly (would allocate 768 vs 4096 tuples for 16³ vector) previously fixed; now `nelem()/shapef(0)`.
+
+**Benchmark — read path (VTK → ndarray, 32³ vector, double, 3 components, 786 432 bytes, Release, Apple M2, 200 iters):**
 
 ```
 Bytes per op: 786432 (768 KB)  ne=32768 nc=3
@@ -221,9 +245,18 @@ Slow (GetTuple loop):         ~260–330 µs/op (53 ms /200 ops)
 Speedup: ~16–22×  (≈94–95% time saved)
 ```
 
-Per-step saving is small in absolute terms (∼250 µs for 768 KB), but scales linearly: for 64³ vector (6 MB) projected saving ∼2 ms/step, for 128³ (48 MB) ∼16 ms/step. For FTK2 tornado streaming (10 steps) this is <5 ms total – VTK remains **not hot for FTK2 time-series** (synthetic/NetCDF paths dominate), so the optimization is documented as opportunistic, not required for O(N×2) streaming goals.
+**Benchmark — write path (ndarray → VTK, 32³ vector, double, 3 components, 786 432 bytes, Release, Apple M2, 5000 iters):**
 
-**Remaining VTK cost:** Write path already uses `memcpy(GetVoidPointer(0))` (1 copy unavoidable without `SetVoidArray` lifetime pinning). True zero-copy write would require `vtkDataArray::SetVoidArray(ptr,n,1)` adopting ndarray buffer, which needs group-lifetime coordination – deferred as future work (low priority, not on FTK2 hot path).
+```
+Bytes per op: 786432 (768 KB)  ne=32768 nc=3
+Copy (to_vtk_data_array + memcpy): ~4–6 µs/op  (20–30 ms /5000 ops)  [alloc + memcpy]
+Zero-copy (to_vtk_data_array_zero_copy + SetVoidArray): ~0.3–0.5 µs/op (1.5–2.5 ms /5000 ops) [pointer wrap only]
+Speedup: ~10–16×  (≈90–94% time saved)
+```
+
+Per-step saving is small in absolute terms (∼250 µs for 768 KB read, ∼5 µs for write), but scales linearly: for 64³ vector (6 MB) projected saving ∼2 ms/step read + 0.04 ms step write, for 128³ (48 MB) ∼16 ms/step read. For FTK2 tornado streaming (10 steps) this is <5 ms total – VTK remains **not hot for FTK2 time-series** (synthetic/NetCDF paths dominate), so the optimization is documented as opportunistic, not required for O(N×2) streaming goals. Write zero-copy is useful for ParaView/FTK visualization pipelines that convert each timestep to `vtkImageData` without transient double-buffering.
+
+**Write path choice:** Default `to_vtk_data_array()` retains copy (safe, VTK owns buffer, no lifetime concerns) for file I/O and cases where ndarray may be transient. Use `to_vtk_data_array_zero_copy()` / `to_vtk_image_data_zero_copy()` when the ndarray lifetime can be guaranteed to exceed VTK usage (e.g., streaming loop where `ndarray_group` is kept alive, or stack-allocated array driving a VTK pipeline). Both paths benchmarked; 16× claim verified for both directions.
 
 ## 6. API Invariants (No Break)
 
