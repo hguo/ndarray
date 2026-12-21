@@ -326,9 +326,7 @@ int test_vtk_to_vtk_image_data() {
 #endif // NDARRAY_HAVE_VTK
 
 int main(int argc, char** argv) {
-#if NDARRAY_HAVE_MPI
-  MPI_Init(&argc, &argv);
-#endif
+  (void)argc; (void)argv;
   std::cout << "=== Running ndarray VTK Tests ===" << std::endl << std::endl;
 
 #if NDARRAY_HAVE_VTK
@@ -347,10 +345,6 @@ int main(int argc, char** argv) {
   } else {
     std::cout << std::endl << "=== Some VTK tests failed ===" << std::endl;
   }
-
-#if NDARRAY_HAVE_MPI
-  MPI_Finalize();
-#endif
 
   return result;
 #else
