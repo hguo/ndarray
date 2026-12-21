@@ -1053,6 +1053,42 @@ void ndarray<T, StoragePolicy>::read_binary_file_sequence(const std::string& pat
 }
 
 #ifdef NDARRAY_HAVE_VTK
+// Helper: check if VTK data type matches ndarray dtype T
+template <typename T>
+inline bool vtk_dtype_matches(int vtk_type) {
+  if constexpr (std::is_same_v<T, char>) return vtk_type == VTK_CHAR;
+  else if constexpr (std::is_same_v<T, unsigned char>) return vtk_type == VTK_UNSIGNED_CHAR;
+  else if constexpr (std::is_same_v<T, short>) return vtk_type == VTK_SHORT;
+  else if constexpr (std::is_same_v<T, unsigned short>) return vtk_type == VTK_UNSIGNED_SHORT;
+  else if constexpr (std::is_same_v<T, int>) return vtk_type == VTK_INT;
+  else if constexpr (std::is_same_v<T, unsigned int>) return vtk_type == VTK_UNSIGNED_INT;
+  else if constexpr (std::is_same_v<T, long>) return vtk_type == VTK_LONG;
+  else if constexpr (std::is_same_v<T, unsigned long>) return vtk_type == VTK_UNSIGNED_LONG;
+  else if constexpr (std::is_same_v<T, float>) return vtk_type == VTK_FLOAT;
+  else if constexpr (std::is_same_v<T, double>) return vtk_type == VTK_DOUBLE;
+  else return false;
+}
+
+// Fast path: if vtkDataArray type matches ndarray T and storage is contiguous,
+// copy via GetVoidPointer(0) + memcpy instead of per-tuple GetTuple loop.
+// Returns true if fast path succeeded, false to fall back to GetTuple.
+template <typename T, typename StoragePolicy>
+inline bool try_vtk_zero_copy_path(vtkDataArray *da, ndarray<T, StoragePolicy> &arr) {
+  if (!da) return false;
+  if (!vtk_dtype_matches<T>(da->GetDataType())) return false;
+  void *src = da->GetVoidPointer(0);
+  if (!src) return false;
+  const size_t nbytes = arr.elem_size() * arr.nelem();
+  const size_t vtk_nbytes = static_cast<size_t>(da->GetNumberOfTuples()) *
+                            static_cast<size_t>(da->GetNumberOfComponents()) *
+                            static_cast<size_t>(da->GetDataTypeSize());
+  if (nbytes != vtk_nbytes) return false;
+  // VTK AoS layout (tuple-major, interleaved components) matches ndarray
+  // storage_[i*nc+j] layout, so a single memcpy is equivalent to GetTuple loop.
+  std::memcpy(arr.pdata(), src, nbytes);
+  return true;
+}
+
 template <typename T, typename StoragePolicy>
 inline int ndarray<T, StoragePolicy>::vtk_data_type() const {
   if constexpr (std::is_same_v<T, char>) return VTK_CHAR;
@@ -1088,6 +1124,9 @@ inline void ndarray<T, StoragePolicy>::from_vtk_data_array(
     reshapef(ne);
     set_multicomponents(0);
   }
+
+  // Fast path: typed memcpy when dtype matches
+  if (try_vtk_zero_copy_path(da, *this)) return;
 
   for (auto i = 0; i < ne; i ++) {
     double *tuple = da->GetTuple(i);
@@ -1137,6 +1176,9 @@ inline void ndarray<T, StoragePolicy>::from_vtk_regular_data(
     fprintf(stderr, "[NDARRAY] fatal error: unsupported data dimension %d.\n", nd);
     assert(false);
   }
+
+  // Fast path: typed memcpy when dtype matches
+  if (try_vtk_zero_copy_path(da, *this)) return;
 
   for (auto i = 0; i < da->GetNumberOfTuples(); i ++) {
     double *tuple = da->GetTuple(i);

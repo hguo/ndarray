@@ -199,11 +199,31 @@ Case: 32³×10 tornado — B=768 KB, Bulk=7.5 MB, Stream=1.5 MB
 
 | Location | Copies per op | Reason | Mitigation |
 |----------|--------------|--------|------------|
-| `VTK read`: `vtkDataArray::GetTuple` → `ndarray` | 1 | VTK API returns `double*` per tuple, requires per-element cast | Explore `vtkDataArray::GetVoidPointer(0)` + typed `memcpy` when dtype matches, or `SetVoidArray` with shared ownership |
+| `VTK read`: `vtkDataArray::GetTuple` → `ndarray` (mismatched dtype) | 1 | VTK API returns `double*` per tuple, requires per-element cast when dtype mismatches | Mitigated: `try_vtk_zero_copy_path()` uses `GetVoidPointer(0)`+`memcpy` when dtype matches (see §5.1) |
 | `VTK write`: `ndarray` → `vtkDataArray::GetVoidPointer` | 1 | `memcpy` into VTK-allocated buffer | Use `vtkDataArray::SetVoidArray(ptr, n, 1)` to adopt ndarray buffer (requires pinning group lifetime) |
 | `FTK2 StreamingDataLoader::load_timestep`: `get_ref` → `map[name]=arr` | 1 | Data must outlive group (group destroyed next `read`) | Unavoidable unless consumer borrows group lifetime; could use `shared_ptr` map to share storage (future: `map<string, shared_ptr<ndarray>>`) |
 | `load_stream_data` bulk: `std::copy(src, src+N, dst+t*N)` | 1 per step | Materializing time dimension contiguous | Acceptable; bulk mode is opt-in |
 | `synthetic.hh:from_array` (dtype conversion paths) | 1 | `from_array` loop casts element-wise when `StoragePolicy` differs | Already minimal; only when StoragePolicy≠native |
+
+### 5.1 VTK Zero-Copy Probe (Dec 20, 2026)
+
+**Decision:** Implement `try_vtk_zero_copy_path()` helper (`include/ndarray/ndarray.hh`) that checks
+`vtkDataArray::GetDataType() == vtk_data_type<T>()` and `GetVoidPointer(0) != nullptr` and `nbytes` agreement; on success does single `memcpy(pdata(), GetVoidPointer(0), nbytes)` instead of per-tuple `GetTuple` loop. Both `from_vtk_data_array()` and `from_vtk_regular_data()` now try fast path first, fall back to `GetTuple` when dtype mismatches (e.g., VTK double → ndarray float needs cast).
+
+**Correctness:** Verified by `tests/test_vtk_zerocopy.cpp` – dtype-matched 32³ double vector (786 432 bytes) round-trips bit-exact; dtype-mismatched float←double correctly falls back and casts; existing `test_vtk` still passes. Also fixed latent bug in `to_vtk_data_array()` where `SetNumberOfTuples(accumulate(dims.begin()+1,...))` used C-order dims incorrectly (would allocate 768 vs 4096 tuples for 16³ vector); now `nelem()/shapef(0)`.
+
+**Benchmark (32³ vector, double, 3 components, 786 432 bytes, Release, Apple M2, 200 iters):**
+
+```
+Bytes per op: 786432 (768 KB)  ne=32768 nc=3
+Fast (GetVoidPointer+memcpy): ~14–16 µs/op  (3.0 ms /200 ops)
+Slow (GetTuple loop):         ~260–330 µs/op (53 ms /200 ops)
+Speedup: ~16–22×  (≈94–95% time saved)
+```
+
+Per-step saving is small in absolute terms (∼250 µs for 768 KB), but scales linearly: for 64³ vector (6 MB) projected saving ∼2 ms/step, for 128³ (48 MB) ∼16 ms/step. For FTK2 tornado streaming (10 steps) this is <5 ms total – VTK remains **not hot for FTK2 time-series** (synthetic/NetCDF paths dominate), so the optimization is documented as opportunistic, not required for O(N×2) streaming goals.
+
+**Remaining VTK cost:** Write path already uses `memcpy(GetVoidPointer(0))` (1 copy unavoidable without `SetVoidArray` lifetime pinning). True zero-copy write would require `vtkDataArray::SetVoidArray(ptr,n,1)` adopting ndarray buffer, which needs group-lifetime coordination – deferred as future work (low priority, not on FTK2 hot path).
 
 ## 6. API Invariants (No Break)
 

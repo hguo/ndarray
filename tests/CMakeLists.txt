@@ -57,6 +57,10 @@ if (NDARRAY_HAVE_VTK)
   add_executable(test_vtk test_vtk.cpp)
   target_link_libraries(test_vtk ndarray)
   add_test(NAME vtk COMMAND test_vtk)
+
+  add_executable(test_vtk_zerocopy test_vtk_zerocopy.cpp)
+  target_link_libraries(test_vtk_zerocopy ndarray)
+  add_test(NAME vtk_zerocopy COMMAND test_vtk_zerocopy)
 endif()
 
 # Parallel NetCDF functionality tests (requires PNetCDF and MPI support)

@@ -425,13 +425,14 @@ inline lattice ndarray_base::get_lattice() const {
 
 inline size_t ndarray_base::ncomponents() const {
   // Compute total number of components by multiplying the first n_component_dims dimensions
+  // (in Fortran-order shapef, which is user-facing). Internal dims is C-order, so use shapef().
   // Examples:
   //   [3, 100, 200] with multicomponents()=1 → ncomponents()=3
   //   [3, 3, 64, 64] with multicomponents()=2 → ncomponents()=9
   //   [100, 200] with multicomponents()=0 → ncomponents()=1 (scalar)
   size_t rtn = 1;
   for (size_t i = 0; i < multicomponents(); i++)
-    rtn *= dims[i];
+    rtn *= shapef(i);
   return rtn;
 }
 
@@ -672,7 +673,7 @@ inline vtkSmartPointer<vtkDataArray> ndarray_base::to_vtk_data_array(std::string
 
   if (n_component_dims == 1) {
     d->SetNumberOfComponents(shapef(0));
-    d->SetNumberOfTuples( std::accumulate(dims.begin()+1, dims.end(), 1, std::multiplies<size_t>()) );
+    d->SetNumberOfTuples(nelem() / shapef(0));
   }
   else if (n_component_dims == 0) {
     d->SetNumberOfComponents(1);
