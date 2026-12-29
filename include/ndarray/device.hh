@@ -3,6 +3,7 @@
 
 #include <ndarray/config.hh>
 #include <memory>
+#include <cstring>
 
 #if NDARRAY_HAVE_CUDA
 #include <cuda_runtime.h>
@@ -65,7 +66,7 @@ public:
     return *this;
   }
 
-  // Allocate device memory
+  // Allocate device memory (sync)
   void allocate(size_t bytes, int device_type, int device_id = 0) {
     free(); // Free any existing allocation
 
@@ -83,6 +84,47 @@ public:
       throw std::runtime_error("Use allocate_sycl() for SYCL device allocation");
 #endif
     }
+  }
+
+  // Pinned host staging allocation (cudaHostAlloc) for async H2D
+  static void* allocate_pinned(size_t bytes) {
+#if NDARRAY_HAVE_CUDA
+    void* p = nullptr;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count)==cudaSuccess && dev_count>0) {
+      if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault)==cudaSuccess) return p;
+    }
+#endif
+    // fallback aligned
+    void* q = nullptr;
+    if (posix_memalign(&q, 64, bytes)!=0) throw std::bad_alloc();
+    return q;
+  }
+  static void free_pinned(void* p) {
+    if(!p) return;
+#if NDARRAY_HAVE_CUDA
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, p)==cudaSuccess && attr.type==cudaMemoryTypeHost) {
+      cudaFreeHost(p); return;
+    }
+#endif
+    std::free(p);
+  }
+
+  // Async copy to device using provided stream (cudaStream_t as void*)
+  void copy_to_device_async(const void* host_ptr, size_t bytes, int device_type, int device_id=0, void* stream_ptr=nullptr) {
+    allocate(bytes, device_type, device_id);
+#if NDARRAY_HAVE_CUDA
+    if (device_type==NDARRAY_DEVICE_CUDA) {
+      CUDA_CHECK(cudaSetDevice(device_id));
+      cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+      if (stream) CUDA_CHECK(cudaMemcpyAsync(ptr_, host_ptr, bytes, cudaMemcpyHostToDevice, stream));
+      else CUDA_CHECK(cudaMemcpy(ptr_, host_ptr, bytes, cudaMemcpyHostToDevice));
+      return;
+    }
+#endif
+    // fallback sync memcpy if no CUDA
+    std::memcpy(ptr_, host_ptr, bytes);
   }
 
 #if NDARRAY_HAVE_SYCL

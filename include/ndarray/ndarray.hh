@@ -16,6 +16,10 @@
 #endif
 
 #include <ndarray/lattice_partitioner.hh>
+#include <ndarray/ndarray_view.hh>
+#if NDARRAY_HAVE_HDF5 || NDARRAY_HAVE_NETCDF || NDARRAY_HAVE_ADIOS2 || NDARRAY_HAVE_ADIOS1 || NDARRAY_HAVE_VTK || NDARRAY_HAVE_PNETCDF
+#include <ndarray/detail/io_headers.hh>
+#endif
 
 #if NDARRAY_HAVE_CUDA
 #include <cuda.h>
@@ -170,6 +174,21 @@ struct ndarray : public ndarray_base {
 
   ndarray<T, StoragePolicy> slice(const lattice&) const;
   ndarray<T, StoragePolicy> slice(const std::vector<size_t>& starts, const std::vector<size_t> &sizes) const;
+
+  // Zero-copy view: non-owning mdspan layout_stride (no div/mod)
+  ndarray_view<T> slice_view(const lattice& l) const;
+  ndarray_view<T> slice_view(const std::vector<size_t>& starts, const std::vector<size_t>& sizes) const;
+  ndarray_view<T> subarray_view(const lattice& l) const { return slice_view(l); }
+  ndarray_view<T> get_view() const;
+  template <typename U> ndarray_view<U> get_view() const; // reinterpret if sizeof equal
+  ndarray_view<const T> get_const_view() const;
+  // Contiguous fast-path check
+  bool is_contiguous_slice(const lattice& l) const;
+  bool is_contiguous() const;
+
+  // View-based mlerp and transposed cache
+  template <typename F=float> bool mlerp_view(const F x[], T v[]) const;
+  const ndarray_view<T>& transposed_view() const; // cached
 
   // Extract a single timestep from time-series data (assumes last dim is time)
   // Returns (n-1)-dimensional array without time dimension
@@ -506,6 +525,11 @@ public: // device management
   void to_host();
   void copy_to_device(int device, int id=0);   // copy to device, keep host data
   void copy_from_device();                     // copy from device to host, keep device data
+  // Async pinned staging
+  void copy_to_device_async(int device, int id=0, void* stream_ptr=nullptr);
+  void prefetch_next_timestep(int next_timestep, void* stream_ptr=nullptr);
+  // Pinned host buffer for double-buffered I/O
+  pinned_vector<T> allocate_pinned_buffer(size_t n) const { pinned_vector<T> v; v.resize(n); return v; }
 
   bool is_on_device() const { return device_type != NDARRAY_DEVICE_HOST; }
   bool is_on_host() const { return device_type == NDARRAY_DEVICE_HOST; }
@@ -725,6 +749,8 @@ private:
   size_t calculate_buffer_size(int neighbor_idx, int pass);
   void pack_boundary_data(int neighbor_idx, std::vector<T>& buffer, int pass = 0);
   void unpack_ghost_data(int neighbor_idx, const std::vector<T>& buffer, int pass = 0);
+  // View-accelerated pack: if slab is contiguous, use memcpy via view
+  bool try_pack_via_view(int neighbor_idx, T* dst, int pass=0);
   MPI_Datatype mpi_datatype() const;
 
   // GPU-aware MPI support
@@ -745,6 +771,7 @@ private:
   int device_type = NDARRAY_DEVICE_HOST;
   int device_id = 0;
   device_ptr devptr_;  // RAII-managed device memory
+  mutable std::shared_ptr<ndarray_view<T>> transposed_cache_;
 
 #if NDARRAY_HAVE_SYCL
   sycl::queue* sycl_queue_ptr = nullptr;  // Optional: user can provide their own queue
@@ -1916,11 +1943,22 @@ inline hid_t ndarray<T, StoragePolicy>::h5_mem_type_id() {
 template <typename T, typename StoragePolicy>
 inline ndarray<T, StoragePolicy> ndarray<T, StoragePolicy>::slice(const lattice& l) const
 {
+  // Fast contiguous memcpy path: if slice is contiguous, do single memcpy
+  if (is_contiguous_slice(l)) {
+    ndarray<T, StoragePolicy> array(l.sizes());
+    size_t off = 0;
+    for (size_t i=0;i<l.nd();++i) off += l.start(i)*s[i];
+    std::memcpy(array.data(), data()+off, l.n()*sizeof(T));
+    array.n_component_dims = n_component_dims;
+    return array;
+  }
+  // Fallback: strided view-assisted copy (still uses lattice::from_integer but only when needed)
   ndarray<T, StoragePolicy> array(l.sizes());
   for (size_t i = 0; i < l.n(); i ++) {
     auto idx = l.from_integer(i);
     array[i] = f(idx);
   }
+  array.n_component_dims = n_component_dims;
   return array;
 }
 
@@ -1941,6 +1979,79 @@ inline ndarray<T, StoragePolicy> ndarray<T, StoragePolicy>::slice_time(size_t t)
   memcpy(&array[0], &storage_[t * s[nd()-1]], s[nd()-1] * sizeof(T));
 
   return array;
+}
+
+template <typename T, typename StoragePolicy>
+inline bool ndarray<T, StoragePolicy>::is_contiguous() const {
+  if (dims.empty()) return true;
+  size_t expected = 1;
+  for (int i = (int)s.size()-1; i >= 0; --i) { if (s[i]!=expected) return false; expected*=dims[i]; }
+  return true;
+}
+template <typename T, typename StoragePolicy>
+inline bool ndarray<T, StoragePolicy>::is_contiguous_slice(const lattice& l) const {
+  if (!is_contiguous()) return false;
+  size_t slice_nelem=l.n();
+  size_t start_off=0; for(size_t i=0;i<l.nd();++i) start_off+=l.start(i)*s[i];
+  size_t end_off=start_off; for(size_t i=0;i<l.nd();++i) if(l.size(i)>0) end_off+=(l.size(i)-1)*s[i];
+  return (end_off - start_off + 1 == slice_nelem);
+}
+template <typename T, typename StoragePolicy>
+inline ndarray_view<T> ndarray<T, StoragePolicy>::slice_view(const lattice& l) const {
+  // lattice stores Fortran-order starts/sizes; internal dims/s are C-order => reverse
+  auto c_st = ndarray_base::f_to_c_order(l.starts());
+  auto c_sz = ndarray_base::f_to_c_order(l.sizes());
+  return get_view().slice_view(c_st, c_sz);
+}
+template <typename T, typename StoragePolicy>
+inline ndarray_view<T> ndarray<T, StoragePolicy>::slice_view(const std::vector<size_t>& st, const std::vector<size_t>& sz) const {
+  // Assume caller passes Fortran-order (matching slice API); convert to C
+  auto c_st = ndarray_base::f_to_c_order(st);
+  auto c_sz = ndarray_base::f_to_c_order(sz);
+  return get_view().slice_view(c_st, c_sz);
+}
+template <typename T, typename StoragePolicy>
+inline ndarray_view<T> ndarray<T, StoragePolicy>::get_view() const {
+  ndarray_view<T> v(const_cast<T*>(storage_.data()), dims, s, device_type, device_id, const_cast<void*>(devptr_.get()));
+  return v;
+}
+template <typename T, typename StoragePolicy>
+template <typename U>
+inline ndarray_view<U> ndarray<T, StoragePolicy>::get_view() const {
+  static_assert(sizeof(U)==sizeof(T), "get_view reinterpret requires equal sizeof");
+  ndarray_view<U> v(reinterpret_cast<U*>(const_cast<T*>(storage_.data())), dims, s, device_type, device_id, const_cast<void*>(devptr_.get()));
+  return v;
+}
+template <typename T, typename StoragePolicy>
+inline ndarray_view<const T> ndarray<T, StoragePolicy>::get_const_view() const {
+  ndarray_view<const T> v(storage_.data(), dims, s, device_type, device_id, const_cast<void*>(devptr_.get()));
+  return v;
+}
+template <typename T, typename StoragePolicy>
+template <typename F>
+inline bool ndarray<T, StoragePolicy>::mlerp_view(const F x[], T v[]) const { return get_view().template mlerp<F>(x, v, multicomponents()); }
+template <typename T, typename StoragePolicy>
+inline const ndarray_view<T>& ndarray<T, StoragePolicy>::transposed_view() const {
+  if (!transposed_cache_) {
+    transposed_cache_=std::make_shared<ndarray_view<T>>(get_view().transposed_view());
+  }
+  return *transposed_cache_;
+}
+template <typename T, typename StoragePolicy>
+inline void ndarray<T, StoragePolicy>::copy_to_device_async(int dev, int id, void* stream_ptr) {
+  if (dev==NDARRAY_DEVICE_CUDA) {
+#if NDARRAY_HAVE_CUDA
+    device_type=NDARRAY_DEVICE_CUDA; device_id=id;
+    devptr_.copy_to_device_async(storage_.data(), sizeof(T)*nelem(), dev, id, stream_ptr);
+#else
+    copy_to_device(dev,id);
+#endif
+  } else copy_to_device(dev,id);
+}
+template <typename T, typename StoragePolicy>
+inline void ndarray<T, StoragePolicy>::prefetch_next_timestep(int /*next_timestep*/, void* /*stream_ptr*/) {
+  // Hint: caller should double-buffer; this is a placeholder that can be extended
+  // to cudaMemPrefetchAsync when unified memory is used.
 }
 
 template <typename T, typename StoragePolicy>
@@ -3323,6 +3434,31 @@ size_t ndarray<T, StoragePolicy>::calculate_buffer_size(int neighbor_idx, int pa
   }
 
   return buffer_size;
+}
+
+template <typename T, typename StoragePolicy>
+bool ndarray<T, StoragePolicy>::try_pack_via_view(int neighbor_idx, T* dst, int pass) {
+  // Build lattice for boundary slab and attempt view contiguous fast path
+  const auto& nb = dist_->neighbors_[neighbor_idx];
+  int dim = nb.direction/2; bool is_high=(nb.direction%2)==1;
+  size_t gw = dist_->ghost_widths_[dim];
+  // Construct starts/sizes for slab in array's dims
+  std::vector<size_t> starts(dims.size(),0), sizes=dims;
+  size_t ghost_off = dist_->local_core_.start(dim) - dist_->local_extent_.start(dim);
+  size_t start_idx = is_high ? (dist_->local_core_.size(dim)-gw) : 0;
+  start_idx += ghost_off;
+  starts[dim]=start_idx; sizes[dim]=gw;
+  // Pass 0/1 trims other dims to core vs extent
+  for(size_t d=0; d<dims.size(); ++d) if((int)d!=dim) {
+    size_t go = dist_->local_core_.start(d)-dist_->local_extent_.start(d);
+    if(pass==0){ starts[d]=go; sizes[d]=dist_->local_core_.size(d); } else { starts[d]=0; sizes[d]=dist_->local_extent_.size(d); }
+  }
+  lattice slab(starts, sizes);
+  if(!is_contiguous_slice(slab)) return false;
+  // Contiguous: single memcpy
+  auto v = slice_view(slab);
+  std::memcpy(dst, v.data(), v.nelem()*sizeof(T));
+  return true;
 }
 
 template <typename T, typename StoragePolicy>
