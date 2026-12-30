@@ -15,6 +15,12 @@ endif ()
 add_library (ndarray SHARED ${ndarray_sources})
 add_library (ndarray::ndarray ALIAS ndarray)
 
+target_include_directories(ndarray PUBLIC
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+
 # Enable standard compiler warnings
 target_compile_options (ndarray PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wno-unused-parameter>
