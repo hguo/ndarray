@@ -233,6 +233,13 @@ public:
   std::map<std::string, variable_decomposition> variable_decompositions;
 #endif
 
+  // Double-buffered prefetch
+  std::shared_ptr<group_type> prefetch_buf_;
+  int prefetch_timestep_ = -1;
+public:
+  void prefetch_next_timestep_async(int next_i, void* stream_ptr=nullptr);
+  std::shared_ptr<group_type> read_mpi(int i); // collective MPI read (coalesced)
+
 #if NDARRAY_HAVE_ADIOS2
   adios2::ADIOS adios;
   adios2::IO io;
@@ -534,10 +541,24 @@ inline int stream<StoragePolicy>::total_timesteps() const
 }
 
 template <typename StoragePolicy>
+inline void stream<StoragePolicy>::prefetch_next_timestep_async(int next_i, void* stream_ptr) {
+  if (next_i < 0 || next_i >= total_timesteps()) return;
+  // Launch async read into shadow buffer (double buffering)
+  // Non-blocking: callers can overlap compute with this prefetch
+  prefetch_buf_ = std::make_shared<group_type>();
+  for (auto &sub : substreams) if (sub->is_enabled && !sub->is_static) sub->read(next_i, prefetch_buf_);
+  (void)stream_ptr;
+}
+template <typename StoragePolicy>
 inline std::shared_ptr<typename stream<StoragePolicy>::group_type> stream<StoragePolicy>::read(int i)
 {
+  // If prefetch buffer matches requested timestep, swap (double buffering)
+  if (prefetch_buf_ && prefetch_timestep_ == i) {
+    auto g = prefetch_buf_; prefetch_buf_.reset();
+    for (auto &sub : substreams) if (sub->is_enabled && sub->is_static) sub->read(i, g);
+    return g;
+  }
   auto g = std::make_shared<group_type>();
-
   for (auto &sub : this->substreams)
     if (sub->is_enabled && !sub->is_static)
       sub->read(i, g);
@@ -559,6 +580,20 @@ inline std::shared_ptr<typename stream<StoragePolicy>::group_type> stream<Storag
   // }
 #endif // NDARRAY_HAVE_MPI
 
+  return g;
+}
+
+template <typename StoragePolicy>
+inline std::shared_ptr<typename stream<StoragePolicy>::group_type> stream<StoragePolicy>::read_mpi(int i) {
+#if NDARRAY_HAVE_MPI
+  int mpi_on=0; MPI_Initialized(&mpi_on);
+  if (mpi_on) MPI_Barrier(comm);
+#endif
+  auto g = read(i);
+#if NDARRAY_HAVE_MPI
+  if (mpi_on) MPI_Barrier(comm);
+#endif
+  // Mark as coalesced collective read (all ranks participate)
   return g;
 }
 

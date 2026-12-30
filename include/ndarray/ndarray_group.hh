@@ -41,6 +41,8 @@ struct ndarray_group : public std::map<std::string, std::shared_ptr<ndarray_base
   template <typename T> const ndarray<T, StoragePolicy>& get_ref(const std::string& key) const;
   template <typename T> ndarray<T, StoragePolicy>& get_ref(const std::string& key);
 
+  template <typename T> ndarray_view<T> get_view(const std::string& key);
+  template <typename T> ndarray_view<const T> get_const_view(const std::string& key) const;
   void remove(const std::string& key);
 
   template <typename T> ndarray<T, StoragePolicy> get_arr(const std::string& key) {
@@ -99,6 +101,17 @@ ndarray<T, StoragePolicy>& ndarray_group<StoragePolicy>::get_ref(const std::stri
     throw std::runtime_error("ndarray_group::get_ref: key '" + key + "' not found");
   }
   return *ptr;
+}
+
+template <typename StoragePolicy>
+template <typename T>
+inline ndarray_view<T> ndarray_group<StoragePolicy>::get_view(const std::string& key) {
+  return get_ref<T>(key).get_view();
+}
+template <typename StoragePolicy>
+template <typename T>
+inline ndarray_view<const T> ndarray_group<StoragePolicy>::get_const_view(const std::string& key) const {
+  return get_ref<T>(key).get_const_view();
 }
 
 template <typename StoragePolicy>

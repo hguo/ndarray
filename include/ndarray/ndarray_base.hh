@@ -21,41 +21,10 @@
 #include <mpi.h>
 #endif
 
-#if NDARRAY_HAVE_VTK
-#include <vtkSmartPointer.h>
-#include <vtkDataArray.h>
-#include <vtkImageData.h>
-#include <vtkPointData.h>
-#include <vtkXMLImageDataReader.h>
-#include <vtkXMLImageDataWriter.h>
-#include <vtkUnstructuredGrid.h>
-#include <vtkXMLUnstructuredGridReader.h>
-#include <vtkXMLPUnstructuredGridReader.h>
-#include <vtkDataReader.h>
-#include <vtkNew.h>
-#endif
-
-#if NDARRAY_HAVE_NETCDF
-#include <netcdf.h>
-#include <netcdf_meta.h>
-#if NDARRAY_HAVE_NETCDF_PARALLEL
-#include <netcdf_par.h>
-#endif
-#endif
-
-#if NDARRAY_HAVE_HDF5
-#include <hdf5.h>
-#endif
-
-#if NDARRAY_HAVE_ADIOS2
-#include <adios2.h>
-#endif
-
-#if NDARRAY_HAVE_ADIOS1
-#include <adios.h>
-#include <adios_read.h>
-#include <adios_error.h>
-#endif
+#include <ndarray/detail/io_fwd.hh>
+// Heavy I/O headers are NOT included here to keep the compile firewall
+// small. Translation units that perform I/O should include
+// <ndarray/detail/io_headers.hh> explicitly.  See docs/NDARRAY_VIEW_PINNED.md
 
 namespace ftk {
 

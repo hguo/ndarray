@@ -9,7 +9,7 @@ endif ()
 
 set (ndarray_sources ndarray.cpp)
 if (NDARRAY_HAVE_CUDA)
-  list (APPEND ndarray_sources ndarray_cuda.cu)
+  list (APPEND ndarray_sources ndarray_cuda.cu ndarray_cuda_mlerp.cu)
 endif ()
 
 add_library (ndarray SHARED ${ndarray_sources})
