@@ -13,6 +13,7 @@ if (NDARRAY_HAVE_CUDA)
 endif ()
 
 add_library (ndarray SHARED ${ndarray_sources})
+add_library (ndarray::ndarray ALIAS ndarray)
 
 # Enable standard compiler warnings
 target_compile_options (ndarray PRIVATE
